@@ -1,4 +1,11 @@
 <!DOCTYPE html>
+<!-- v22.19-inbox-report-merge 2026-11-29
+     ① 收件箱「本周周报·五段式草稿」直接合并到「报告模板编辑器」：收件箱只在「记一笔」留入口按钮，
+        生成/编辑/导出/历史全部在编辑器内完成；共用 reportTemplates.weekly / reportContents.weekly
+        与 generateReportContent，不再有独立的周报卡片与重复实现。
+     ② 收件箱布局调整：记一笔 → 待转入任务 → 桌面看板任务 → 未完成原因分布（最下）。
+        generateReportContent 增补五段式字段识别（本周完成/关键进展/未完成与原因/下周三件事/卡点与求助）。
+     ------------------------------------------------------------ -->
 <!-- v22.18-longtask-every-workday 2026-11-29
      ★ 长期任务不再受 endDate 限制：未完成任务从 startDate 起「每个工作日」自动排入上午/下午，
        直到任务完成；当天有插单时仍按剩余容量自动压缩长期任务。两端同规则。
@@ -720,7 +727,7 @@ v21.51-mobile-split  2026-10-10
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.18">
+    <meta name="app-version" content="22.19">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -1062,6 +1069,13 @@ tr.settlement-default { border-left:4px solid #adb5bd; }
 .report-preview-box .report-header { font-size:14px; font-weight:700; color:var(--primary); text-align:center; padding-bottom:3px; border-bottom:2px solid var(--primary); margin-bottom:4px; }
 .report-preview-box .field-content span { display:block; padding:0; line-height:1.3; }
 .report-preview-box .report-meta { font-size:12px; color:var(--text-secondary); text-align:center; padding:1px 0 4px 0; border-bottom:1px solid #e9ecef; margin-bottom:4px; display:flex; justify-content:center; gap:16px; flex-wrap:wrap; }
+/* 【v22.19】收件箱周报速填：与报告模板编辑器共用字段/内容，样式与预览一致 */
+.ui22-week-quick { max-height:340px; overflow-y:auto; padding:4px 8px; background:#f8fafc; border:1px solid #e9ecef; border-radius:8px; }
+.ui22-week-quick .wk-title { font-weight:600; color:var(--primary); font-size:13px; margin:2px 0 1px; }
+.ui22-week-quick .wk-content { margin:0 0 6px 0; padding:3px 8px; min-height:24px; background:#fff; border:1px solid #e9ecef; border-radius:4px; font-size:12px; line-height:1.5; white-space:pre-wrap; overflow-wrap:break-word; word-break:break-word; }
+.ui22-week-quick .wk-content:focus { border-color:var(--primary); outline:none; }
+.ui22-week-quick .wk-content:empty::before { content:'点击此处输入内容…'; color:#adb5bd; font-style:italic; }
+.ui22-week-quick .wk-tip { font-size:11px; color:var(--text-secondary,#64748b); margin-top:4px; }
 .commission-card { border:1px solid var(--border); border-radius:8px; padding:12px 16px; background:#fafcff; margin-bottom:8px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; }
 .commission-card .info { display:flex; flex-wrap:wrap; gap:16px; align-items:baseline; }
 .commission-card .info .type { font-weight:600; font-size:15px; color:var(--primary); }
@@ -9204,7 +9218,10 @@ function renderSettlement(mc) {
                   <span style="color:var(--text-secondary);font-size:13px;">碎片任务先收进来，转出后进入今日安排（桌面端可见）</span></div>
                 <div class="card">
                   <div class="card-header"><h3>✍️ 记一笔</h3>
-                    <span style="color:var(--text-tertiary);font-size:12px;">碎片任务一次记全：任务名 / 关联项目 / 积分 / 估时，转入时还能再改</span></div>
+                    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                      <span style="color:var(--text-tertiary);font-size:12px;">碎片任务一次记全：任务名 / 关联项目 / 积分 / 估时，转入时还能再改</span>
+                      <button class="btn btn-sm" onclick="openWeeklyTemplateEditor()">📅 本周周报 →</button>
+                    </div></div>
                   <div class="ui22-addrow full">
                     <input id="inboxInput" class="form-input a-title" placeholder="记下一个碎片任务…"
                       onkeydown="if(event.key==='Enter')addInboxItem()">
@@ -9213,18 +9230,6 @@ function renderSettlement(mc) {
                     <input id="inboxEst" class="form-input a-est" type="number" min="5" max="6000" step="5" value="60" title="估时(分钟)">
                     <button class="btn btn-primary" onclick="addInboxItem()">＋ 收入</button>
                   </div>
-                </div>
-                <div class="card" id="weeklyDraftHost">
-                  <div class="card-header"><h3>📅 本周周报 · 五段式草稿</h3>
-                    <div style="display:flex;gap:8px;">
-                      <button class="btn btn-sm" onclick="generateFivePartWeekly()">生成草稿</button>
-                      <button class="btn btn-sm btn-primary" onclick="exportWeeklyDraft()">导出文本</button>
-                    </div></div>
-                  <div id="weeklyDraftBody" style="color:var(--text-secondary);font-size:13px;white-space:pre-wrap;line-height:1.8;">点击「生成草稿」汇总本周完成情况</div>
-                </div>
-                <div class="card" id="reasonStatsHost">
-                  <div class="card-header"><h3>📊 未完成原因分布（近14天）</h3></div>
-                  <div id="reasonStatsBody" style="color:var(--text-secondary);font-size:13px;">加载中…</div>
                 </div>
                 <div class="card">
                   <div class="card-header"><h3>📋 待转入任务</h3><span class="tag">${arr.length} 条</span></div>
@@ -9241,6 +9246,10 @@ function renderSettlement(mc) {
                     保存后自动重排；删除即撤销，桌面看板同步生效。（v22.11 关联项目改为下拉，可选工作台项目节点/任务）
                   </div>
                   <div id="inboxDeskHost"><div class="empty-state">加载中…</div></div>
+                </div>
+                <div class="card" id="reasonStatsHost">
+                  <div class="card-header"><h3>📊 未完成原因分布（近14天）</h3></div>
+                  <div id="reasonStatsBody" style="color:var(--text-secondary);font-size:13px;">加载中…</div>
                 </div>`;
             // 【v22.11】DOM 重建完成后再异步拉取并回填桌面任务（修复竞态）
             loadDeskTasks(function() {
@@ -9253,10 +9262,8 @@ function renderSettlement(mc) {
                     : '<div class="empty-state">桌面看板还没有新增任务。在桌面点「记插单」→ 新建任务，这里就会同步出现。</div>';
             });
             updateInboxBadge();
-            if (window._weeklyDraft) {
-                const wb = document.getElementById('weeklyDraftBody');
-                if (wb) wb.textContent = window._weeklyDraft;
-            }
+            // 【v22.19】周报速填区从共享的 reportContents.weekly 渲染（与模板编辑器同源）
+            renderWeeklyDraftBody();
             renderReasonStats();
         }
 
@@ -10560,33 +10567,64 @@ function renderDataReport(mc) {
     // 【v22.1】周报草稿与原因分布两块已移至收件箱页（见 renderInbox），此处保留数据填报主表
 }
 
-// 【v22 3.5】五段式周报：本周完成 / 关键进展 / 未完成与原因 / 下周三件事 / 卡点与求助
-function generateFivePartWeekly() {
+// 【v22.19】周报草稿与「报告模板编辑器」整合：共用 appData.reportTemplates.weekly /
+// reportContents.weekly 与 generateReportContent，卡片内即速填，编辑器内即完整编辑，双向同步。
+function weeklyDraftFields() {
+    const fs = (appData.reportTemplates && appData.reportTemplates.weekly) || [];
+    return fs.length ? fs.slice() : ['项目概况', '本周工作内容', '完成进度', '下周计划', '存在问题'];
+}
+function weeklyDraftContents() {
+    if (!appData.reportContents) appData.reportContents = { weekly: {}, monthly: {} };
+    if (!appData.reportContents.weekly) appData.reportContents.weekly = {};
+    return appData.reportContents.weekly;
+}
+function renderWeeklyDraftBody() {
+    const host = document.getElementById('weeklyDraftBody');
+    if (!host) return;
+    const ct = weeklyDraftContents();
+    host.innerHTML = weeklyDraftFields().map(function(f) {
+        return '<div class="wk-title">【' + esc(f) + '】</div>'
+            + '<div class="wk-content" contenteditable="true" data-field="' + escAttr(f) + '"'
+            + ' oninput="onReportFieldInput(this)">' + reportContentToSafeHtml(ct[f] || '') + '</div>';
+    }).join('') + '<div class="wk-tip">💡 点击内容直接修改，自动保存到周报模板内容；「模板编辑器」可调整字段、保存历史报告。</div>';
+}
+function weeklyPeriodText() {
     const now = new Date();
-    const weekStart = new Date(now); weekStart.setDate(now.getDate() - ((now.getDay() + 6) % 7));
-    const ws = fmtLocal(weekStart);
-    const doneTasks = appData.tasks.filter(t => t.completed && t.completedDate && t.completedDate >= ws);
-    const pending = appData.tasks.filter(t => !t.completed);
-    const carriedPlans = (window._allPlansForWeek || []).filter(p => p.status === 'carried');
-    const blockers = [];
-    appData.projects.forEach(p => (p.nodes || []).forEach(n => {
-        if (n.blocker) blockers.push(p.company + ' - ' + n.name + '：' + n.blocker);
-    }));
-    const draft = [
-        '1. 本周完成：' + (doneTasks.length ? doneTasks.map(t => t.title).join('、') : '暂无'),
-        '2. 关键进展：' + (doneTasks.length ? doneTasks.slice(0, 3).map(t => '「' + t.title + '」完成').join('；') : '暂无'),
-        '3. 未完成与原因：' + (pending.length ? pending.slice(0, 5).map(t => t.title + (t.reason ? '（' + t.reason + '）' : '')).join('、') : '暂无'),
-        '4. 下周三件事：' + (pending.slice(0, 3).map(t => t.title).join('、') || '待定'),
-        '5. 卡点与求助：' + (blockers.length ? blockers.join('；') : (carriedPlans.length ? carriedPlans.map(p => p.title + '（' + (p.reason || '结转') + '）').join('；') : '暂无'))
-    ].join('\n');
-    window._weeklyDraft = draft;
-    const body = document.getElementById('weeklyDraftBody');
-    if (body) body.textContent = draft;
-    showToast('✅ 周报草稿已生成');
-    return draft;
+    const day = now.getDay();
+    const ws = new Date(now); ws.setDate(now.getDate() - (day === 0 ? 6 : day - 1));
+    const we = new Date(ws); we.setDate(ws.getDate() + 6);
+    return fmtLocal(ws) + ' ~ ' + fmtLocal(we);
+}
+function weeklyDraftText() {
+    const ct = weeklyDraftContents();
+    const fs = weeklyDraftFields();
+    if (!fs.some(function(f) { return String(ct[f] || '').trim(); })) {
+        return window._weeklyDraft || '点击「生成草稿」汇总本周完成情况';
+    }
+    return '【环境咨询周报】\n报告周期：' + weeklyPeriodText() + '\n\n'
+        + fs.map(function(f) { return '【' + f + '】\n' + (String(ct[f] || '').trim() || '（空）'); }).join('\n\n');
+}
+function openWeeklyTemplateEditor() {
+    window._reportType = 'weekly';
+    navigateTo('report-template');
+    showToast('已打开周报模板编辑器，字段与内容与收件箱周报共用');
+}
+function generateFivePartWeekly() {
+    const ct = weeklyDraftContents();
+    const fs = weeklyDraftFields();
+    fs.forEach(function(f) { ct[f] = generateReportContent('weekly', f); });
+    window._weeklyDraft = weeklyDraftText();
+    saveData();
+    renderWeeklyDraftBody();
+    // 【v22.19】周报已合并到模板编辑器：生成后立刻刷新编辑器预览
+    if (document.getElementById('reportPreviewContent')) {
+        try { previewReportFromEditor(); } catch (e) { console.warn('周报预览刷新失败', e); }
+    }
+    showToast('✅ 周报草稿已按模板字段生成');
+    return window._weeklyDraft;
 }
 function exportWeeklyDraft() {
-    const text = window._weeklyDraft || generateFivePartWeekly();
+    const text = weeklyDraftText();
     const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
@@ -11152,6 +11190,23 @@ function renderTemplates(mc) {
         // ============================================================
         // 报告模板（完整，含自动生成内容）
         // ============================================================
+// 【v22.19】五段式字段的共享数据源：报告模板编辑器与收件箱周报卡片都走这里
+function fivePartWeeklyData() {
+    const now = new Date();
+    const wsDate = new Date(now); wsDate.setDate(now.getDate() - ((now.getDay() + 6) % 7));
+    const ws = fmtLocal(wsDate);
+    const all = appData.tasks || [];
+    const doneTasks = all.filter(function(t) { return t.completed && t.completedDate && t.completedDate >= ws; });
+    const pending = all.filter(function(t) { return !t.completed; });
+    const carriedPlans = (window._allPlansForWeek || []).filter(function(p) { return p.status === 'carried'; });
+    const blockers = [];
+    (appData.projects || []).forEach(function(p) {
+        (p.nodes || []).forEach(function(n) {
+            if (n.blocker) blockers.push(p.company + ' - ' + n.name + '：' + n.blocker);
+        });
+    });
+    return { doneTasks: doneTasks, pending: pending, carriedPlans: carriedPlans, blockers: blockers };
+}
 function generateReportContent(type, fieldName) {
     const now = new Date();
     const today = fmtLocal(now);
@@ -11179,6 +11234,30 @@ function generateReportContent(type, fieldName) {
     const nextMonthStartStr = fmtLocal(nextMonthStart);
     const nextMonthEndStr = fmtLocal(nextMonthEnd);
     const field = fieldName.toLowerCase();
+
+    // === 【v22.19】五段式周报字段（编辑器与收件箱周报共用）===
+    if (field.includes('本周') && field.includes('完成')) {
+        const d = fivePartWeeklyData().doneTasks;
+        return d.length ? d.map(function(t) { return '• ' + t.title; }).join('\n') : '本周暂无完成任务。';
+    }
+    if (field.includes('关键') && field.includes('进展')) {
+        const d = fivePartWeeklyData().doneTasks.slice(0, 5);
+        return d.length ? d.map(function(t) { return '• ' + t.title + ' 已完成'; }).join('\n') : '本周暂无关键进展。';
+    }
+    if (field.includes('未完成') && (field.includes('原因') || field.includes('问题'))) {
+        const p = fivePartWeeklyData().pending.slice(0, 8);
+        return p.length ? p.map(function(t) { return '• ' + t.title + (t.reason ? '（' + t.reason + '）' : '（原因待补）'); }).join('\n') : '暂无未完成任务。';
+    }
+    if (field.includes('下周') && (field.includes('三件事') || field.includes('重点') || field.includes('件事'))) {
+        const p = fivePartWeeklyData().pending.slice(0, 3);
+        return p.length ? p.map(function(t, i) { return (i + 1) + '. ' + t.title; }).join('\n') : '下周三件事待定。';
+    }
+    if (field.includes('卡点') || field.includes('求助')) {
+        const d = fivePartWeeklyData();
+        if (d.blockers.length) return d.blockers.join('；');
+        if (d.carriedPlans.length) return d.carriedPlans.map(function(p) { return p.title + '（' + (p.reason || '结转') + '）'; }).join('；');
+        return '暂无卡点与求助。';
+    }
 
     // === 新增：工作日志字段 ===
     if (field.includes('日志') || field.includes('工作记录')) {
@@ -11400,8 +11479,14 @@ function renderReportTemplate(mc) {
                 <button class="btn btn-sm" style="background:#1a3a5c;color:white;" onclick="exportReportTemplate()">导出</button>
                 <button class="btn btn-sm" style="background:#6c7a94;color:white;" onclick="importReportTemplate()">导入</button>
                 <button class="btn btn-sm" style="background:#6c7a94;color:white;" onclick="viewReportHistory()">📚 历史</button>
-                <button class="btn btn-sm btn-success" onclick="saveReportSnapshot()">💾 保存报告</button>
-                <span style="font-size:11px;color:#6c7a94;">💡 拖拽排序 · 点击 ✕ 删除</span>
+                    <button class="btn btn-sm btn-success" onclick="saveReportSnapshot()">💾 保存报告</button>
+                    <button class="btn btn-sm btn-ghost" onclick="navigateTo('inbox')">📥 收件箱</button>
+                </div>
+                <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;align-items:center;">
+                    <span class="tag" style="background:#e8f1fa;color:#1a3a5c;">📅 收件箱周报已合并至此</span>
+                    <button class="btn btn-sm btn-info" onclick="generateFivePartWeekly()">⚡ 生成周报草稿</button>
+                    <button class="btn btn-sm" style="background:#1a3a5c;color:white;" onclick="exportWeeklyDraft()">📤 导出周报文本</button>
+                <span style="font-size:11px;color:#6c7a94;">💡 下方字段可直接编辑，生成/导出与周报共用同一份内容</span>
             </div>
             <div class="report-fields-editor" id="reportFieldsEditor">
                 ${fieldsHtml}
