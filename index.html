@@ -1,7 +1,11 @@
 <!DOCTYPE html>
-<!-- v22.16-inbox-full-fields 2026-11-29
-     修复旧算法把同一任务拆成上午/下午两行：收件箱、日历徽标、周/日时段视图统一折叠展示；
-     编辑/删除按整个任务处理，估时不再被旧片段 seg_min 吃掉。
+<!-- v22.17-sched-speed-and-longtasks 2026-11-29
+     ① 删除任务改为乐观删除：本地立即移除+即时重绘，云端墓碑/重排后台异步，按钮不再长时间转圈；
+     ② 左下角时间改为当前时间每秒刷新（原首次加载时间永久冻结）；
+     ③ 长期任务（任务分配里带 startDate/endDate 的未完成任务）按上午/下午剩余容量自动排入：
+        插单先占、长期填剩余，无插单则占满整个时段；休息日不自动排。
+     ④ 日历切换/首次打开加速：同范围 45 秒缓存 + stale-while-revalidate + 去重在飞请求；
+        修复日模式 days[6] 越界导致 endStr 错误。
      ------------------------------------------------------------ -->
 <!-- ============================================================
      v21.68-district-header-sticky-top  2026-11-03
@@ -712,7 +716,7 @@ v21.51-mobile-split  2026-10-10
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.16">
+    <meta name="app-version" content="22.17">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -5518,28 +5522,28 @@ appData.reportHistory = appData.reportHistory.filter(r => r && r.id);
             SYNCING: '同步中...', SYNC_FAIL: '同步失败', SYNCED: '已同步',
             SNAP_FALLBACK: '同步成功（快照失败）', RESTORED_LATEST: '已恢复最新版本'
         };
-        // 【v22.9】渲染版本标识：版本号从 meta 读取（跑旧缓存时显示旧号 → 一眼看出没更新）
+        // 【v22.17】渲染版本标识：版本号从 meta 读取（跑旧缓存时显示旧号 → 一眼看出没更新）
+        // 【v22.17 修复】时间改为「当前时间」实时刷新，不再用首次加载时间永久冻结。
+        function _verClockText() {
+            var d = new Date(), p = function(n) { return String(n).padStart(2, '0'); };
+            return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) +
+                 ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+        }
         function renderVersionBadge() {
             var el = document.getElementById('sidebarVer');
             if (!el) return;
             try {
                 var m = document.querySelector('meta[name="app-version"]');
                 var ver = m ? (m.getAttribute('content') || '') : '';
-                var key = 'wb_first_loaded_at';
-                var ts = localStorage.getItem(key);
-                if (!ts) {
-                    var d = new Date(), p = function(n) { return String(n).padStart(2, '0'); };
-                    ts = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) +
-                         ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
-                    try { localStorage.setItem(key, ts); } catch (e) {}
-                }
-                el.innerHTML = '<b>v' + esc(ver) + '</b> · ' + esc(ts);
+                el.innerHTML = '<b>v' + esc(ver) + '</b> · ' + esc(_verClockText());
             } catch (e) {
                 el.textContent = '版本未知';
             }
         }
         // 【v22.9】脚本位于 body 末尾，DOM 已就绪 → 直接渲染一次
         try { renderVersionBadge(); } catch (e) { console.warn('版本标识渲染失败', e); }
+        // 【v22.17】每秒刷新当前时间，左下角时钟不再静止
+        try { setInterval(function() { renderVersionBadge(); }, 1000); } catch (e) {}
         function setSync(key, type) { return updateSyncStatus(SYNC_MSG[key] || key, type); }
         // 【v22.8】同步看门狗：一次网络挂起会让状态永远停在「同步中」，
         // 用户以为坏了。超过阈值仍是「同步中」就自动复位（本地数据始终保留）。
@@ -9008,29 +9012,56 @@ function renderSettlement(mc) {
                 }), 15000, false).then(done).catch(function() { done(false); });
             });
         }
+        // 【v22.17】乐观删除：本地先移除+立即重绘，云端墓碑/重排放后台异步，按钮不再长时间转圈
+        function _deskRemoveLocal(ids) {
+            const kill = {}; (ids || []).forEach(function(x) { kill[String(x)] = 1; });
+            _wbDeskTasks = _wbDeskTasks.filter(function(x) {
+                const key = String(x.id || '');
+                if (kill[key]) return false;
+                const merged = x._wb_merged_ids || [];
+                return !merged.some(function(m) { return kill[String(m)]; });
+            });
+            // 同步清理时段计划缓存里的对应片段，让日历即时反映删除
+            Object.keys(_wbSlotsPlanMap || {}).forEach(function(d) {
+                ['am', 'pm'].forEach(function(sl) {
+                    const cell = (_wbSlotsPlanMap[d] || {})[sl];
+                    if (!cell) return;
+                    _wbSlotsPlanMap[d][sl] = cell.filter(function(p) {
+                        return !kill[String(p.id || '')] && !(p._wb_merged_ids || []).some(function(m) { return kill[String(m)]; });
+                    });
+                });
+            });
+        }
         function deleteDeskTask(id) {
             const t = _wbDeskTasks.find(function(x) { return x.id === id; });
             if (!t) return;
             if (!confirm('确定删除「' + (t.title || '') + '」这条安排？桌面看板会同步撤销。')) return;
             const btn = document.querySelector('button[onclick="deleteDeskTask(\'' + id + '\')"]');
-            if (btn && btn.dataset.busy === '1') return;   // 防连点：卡住时重复点会产生多份片段
+            if (btn && btn.dataset.busy === '1') return;   // 防连点
             if (btn) { btn.dataset.busy = '1'; btn.disabled = true; btn.textContent = '删除中…'; }
-            const done = function(ok) {
-                if (btn) { btn.disabled = false; btn.textContent = '删除'; delete btn.dataset.busy; }
-                loadDeskTasks(function() {
-                    renderInbox(document.getElementById('mainContent'));
-                    if (typeof _slotsRender === 'function') _slotsRender();
-                    showToast(ok ? '🗑️ 已删除，桌面看板将同步撤销' : '⚠️ 删除未完成，请重试');
-                });
-            };
             // 【v22.12】折叠显示后一行代表整个任务，删除要清掉它的全部旧片段
             const removedIds = _deskGroupIds(t);
-            // 【v22.15】先写墓碑（失败也继续删），再重排；带 15 秒超时兜底
-            withTimeout(writePlanTombstones(removedIds), 8000, false).then(function() {
-                withTimeout(new Promise(function(resolve) {
+            // ① 乐观更新：本地立即移除并即时重绘，UI 零等待
+            _deskRemoveLocal(removedIds);
+            const host = document.getElementById('inboxDeskHost');
+            if (host) {
+                host.innerHTML = _wbDeskTasks.length
+                    ? '<div class="ui22-inbox-list">' + _wbDeskTasks.map(_deskRowHtml).join('') + '</div>'
+                    : '<div class="empty-state">桌面看板还没有新增任务。在桌面点「记插单」→ 新建任务，这里就会同步出现。</div>';
+            }
+            const cntEl = document.getElementById('inboxDeskCount');
+            if (cntEl) cntEl.textContent = _wbDeskTasks.length + ' 条';
+            if (typeof _slotsRender === 'function') _slotsRender();
+            if (btn) { btn.disabled = false; btn.textContent = '删除'; delete btn.dataset.busy; }
+            showToast('🗑️ 已删除，正在同步撤销…');
+            // ② 后台异步：墓碑+重排并行，不阻塞 UI；写墓碑后再重排保证桌面不回推
+            withTimeout(writePlanTombstones(removedIds), 6000, false).then(function() {
+                return withTimeout(new Promise(function(resolve) {
                     reschedulePlans([], removedIds, resolve);
-                }), 15000, false).then(done).catch(function() { done(false); });
-            });
+                }), 12000, false);
+            }).then(function(ok) {
+                console.log(ok ? '[v22.17] 删除后台同步完成' : '[v22.17] 删除同步未完成，墓碑已写防回推');
+            }).catch(function(e) { console.error('[v22.17] 删除后台异常:', e); });
         }
 
         function renderInbox(mc) {
@@ -9456,7 +9487,8 @@ function renderSettlement(mc) {
                 if (cb) cb();
             });
         }
-        // 【v22.4】当天到期的普通项目任务（tasks 表），排除已排入今日安排的
+        // 【v22.17】当天生效的长期任务（任务分配里带 startDate/endDate 的未完成任务）
+        // 排除已在时段安排里出现过的 task_id，避免与手动插单重复。
         function _slotsPlainTasks(ds) {
             try {
                 const all = (typeof appData !== 'undefined' && appData.tasks) || [];
@@ -9479,12 +9511,55 @@ function renderSettlement(mc) {
                     if (t.id && inPlan[String(t.id)]) return;
                     out.push(t);
                 });
-                return out.slice(0, 3);
+                return out;
             } catch (e) {
                 return [];
             }
         }
-        function _slotsRender() {
+        // 【v22.17】长期任务自动排时段：按当天该时段「剩余容量」分配分钟数。
+        // 规则：先计入手动插单占用的分钟，长期任务填剩余；无插单则占满整个时段。
+        // 多条长期任务按到期日(紧急)优先排序，在剩余容量内均分（每条都能显示、总量仍填满），
+        // 均分不足 30 分钟时则依次整段分配。纯展示层计算，不写云端。
+        function _slotsLongAlloc(ds, slot, cfg, arr) {
+            const cap = _slotsSlotMinutes(cfg, ds, slot);
+            let used = 0;
+            (arr || []).forEach(function(p) {
+                used += Math.max(0, parseInt(p.seg_min, 10) || parseInt(p.est_min, 10) || 0);
+            });
+            const left = Math.max(0, cap - used);
+            if (left <= 0) return [];
+            const longs = _slotsPlainTasks(ds).slice().sort(function(a, b) {
+                const da = String(a.endDate || a.dueDate || '9999');
+                const db = String(b.endDate || b.dueDate || '9999');
+                return da.localeCompare(db);
+            });
+            if (!longs.length) return [];
+            const out = [];
+            const per = Math.floor(left / longs.length);
+            if (per >= 30) {
+                // 均分：前 n-1 条各 per 分钟，最后一条拿全部余数，总量严格等于剩余容量
+                let rest = left;
+                longs.forEach(function(t, i) {
+                    const take = (i === longs.length - 1) ? rest : per;
+                    out.push({ t: t, min: Math.max(0, take) });
+                    rest -= Math.max(0, take);
+                });
+            } else {
+                // 容量不够均分到 30 分钟：按紧急度整段分配，直到填满
+                let rest = left;
+                for (let i = 0; i < longs.length && rest > 0; i++) {
+                    const take = Math.min(rest, cap);
+                    out.push({ t: longs[i], min: take });
+                    rest -= take;
+                }
+            }
+            return out;
+        }
+        // 【v22.17】日历加载缓存：同一周/日范围在 TTL 内复用，切换不重复请求云端
+        let _wbSlotsPlanCache = {};   // key: startStr|endStr -> {map, at}
+        let _wbSlotsInflight = null;  // 正在拉取的 range key
+        const _SLOT_CACHE_TTL = 45000;
+        function _slotsRender(force) {
             const host = document.getElementById('slotGridHost');
             if (!host) return;
             const anchor = _wbSlotsAnchor || _slotsStartOfWeek(new Date());
@@ -9496,13 +9571,28 @@ function renderSettlement(mc) {
                 days.push(d);
             }
             const startStr = fmtLocal(days[0]);
-            const endStr = fmtLocal(days[6]);
+            const endStr = fmtLocal(days[days.length - 1]);   // 【v22.17 修复】日模式 days[6] 越界
             const label = document.getElementById('calMonthLabel');
             if (label) {
                 const f = function(d) { const p = fmtLocal(d).split('-'); return p[0] + '/' + p[1] + '/' + p[2]; };
                 label.textContent = days.length > 1 ? (f(days[0]) + ' — ' + f(days[days.length - 1])) : f(days[0]);
             }
-            _slotsLoadPlans(startStr, endStr, function() { _slotsPaint(host, days); });
+            // 【v22.17】先用缓存即时绘制，再按需后台刷新（stale-while-revalidate）
+            const ck = startStr + '|' + endStr;
+            const cached = _wbSlotsPlanCache[ck];
+            if (cached && !force) {
+                _wbSlotsPlanMap = cached.map;
+                _slotsPaint(host, days);
+                if (Date.now() - cached.at < _SLOT_CACHE_TTL) return;
+            }
+            // 已有相同范围请求在飞，避免重复拉取
+            if (_wbSlotsInflight === ck && !force) return;
+            _wbSlotsInflight = ck;
+            _slotsLoadPlans(startStr, endStr, function() {
+                _wbSlotsPlanCache[ck] = { map: _wbSlotsPlanMap, at: Date.now() };
+                if (_wbSlotsInflight === ck) _wbSlotsInflight = null;
+                _slotsPaint(host, days);
+            });
         }
         function _slotsPaint(host, days) {
             const cfg = _wbSlotsCfg || { slots: { summer: { am: ['08:30', '12:00'], pm: ['13:30', '18:00'] }, standard: { am: ['09:00', '12:00'], pm: ['13:00', '17:30'] } }, profile: 'auto', summer_range: { from: '04-01', to: '10-31' } };
@@ -9533,21 +9623,13 @@ function renderSettlement(mc) {
                     const rest = (typeof wbIsWorkday === 'function') ? !wbIsWorkday(d) : (d.getDay() === 0 || d.getDay() === 6);
                     const arr = ((_wbSlotsPlanMap[ds] || {})[slot]) || [];
                     if (arr.length) anyPlan = true;
-                    // 【v22.4】普通项目任务：按到期日归入当天「未排时段」（只放上午格一次）
-                    const plain = (slot === 'am') ? _slotsPlainTasks(ds) : [];
-                    if (plain.length) anyPlan = true;
-                    const total = arr.length + plain.length;
+                    // 【v22.17】长期任务按剩余容量自动填入上午/下午（插单先占，长期填剩余）
+                    // 休息日不自动排长期任务（与"工作日排程"一致）；有手动插单的日子仍照常显示
+                    const alloc = rest ? [] : _slotsLongAlloc(ds, slot, cfg, arr);
+                    if (alloc.length) anyPlan = true;
+                    const total = arr.length + alloc.length;
                     const cls = 'slot-cell' + (rest ? ' slot-rest' : '') + (ds === todayStr ? ' slot-today' : '') + (total ? '' : ' slot-empty');
                     html += '<div class="' + cls + '" data-ds="' + ds + '" data-slot="' + slot + '">';
-                    if (plain.length) {
-                        html += '<div class="slot-subhead">当日待办 · 未排时段</div>';
-                        plain.forEach(function(t) {
-                            html += '<div class="slot-task st-plain" title="' + esc(t.title || '') + '">'
-                                + '<span class="st-dot"></span>'
-                                + '<span class="st-title">' + esc(t.title || '（无标题）') + '</span>'
-                                + '<span class="st-meta">待办</span></div>';
-                        });
-                    }
                     const shown = arr.slice(0, 4);
                     shown.forEach(function(p) {
                         const st = p.status || 'planned';
@@ -9559,6 +9641,15 @@ function renderSettlement(mc) {
                     });
                     if (arr.length > shown.length) {
                         html += '<div class="slot-task st-more">还有 ' + (arr.length - shown.length) + ' 项</div>';
+                    }
+                    if (alloc.length) {
+                        html += '<div class="slot-subhead">长期任务 · 自动填充</div>';
+                        alloc.forEach(function(a) {
+                            html += '<div class="slot-task st-plain" title="' + esc(a.t.title || '') + '（长期任务自动排入剩余时段）">'
+                                + '<span class="st-dot"></span>'
+                                + '<span class="st-title">' + esc(a.t.title || '（无标题）') + '</span>'
+                                + '<span class="st-meta">自动 ' + a.min + '分</span></div>';
+                        });
                     }
                     html += '</div>';
                 });
