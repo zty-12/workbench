@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- v22.14-same-task-est-sync 2026-11-28
+<!-- v22.15-delete-tombstone 2026-11-29
      修复旧算法把同一任务拆成上午/下午两行：收件箱、日历徽标、周/日时段视图统一折叠展示；
      编辑/删除按整个任务处理，估时不再被旧片段 seg_min 吃掉。
      ------------------------------------------------------------ -->
@@ -712,7 +712,7 @@ v21.51-mobile-split  2026-10-10
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.14">
+    <meta name="app-version" content="22.15">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -8746,6 +8746,43 @@ function renderSettlement(mc) {
                   if (cb) cb();
               }).catch(function(e) { console.error('[v22.5] 读取桌面任务失败:', e); if (cb) cb(); });
         }
+        // ===== 【v22.15】跨端删除墓碑 =====
+        // 网页删除/编辑任务时，把被删片段 id 写入云端 notes(id='plan_del_tombstones')。
+        // 桌面看板上传前会读墓碑并剔除这些 id，杜绝"网页删了→桌面旧数据又推回来"。
+        const PLAN_DEL_TOMB_ID = 'plan_del_tombstones';
+        function writePlanTombstones(ids) {
+            if (!supabaseClient || !getSupabaseConfig()) return Promise.resolve(false);
+            const add = (ids || []).filter(Boolean).map(String);
+            if (!add.length) return Promise.resolve(true);
+            return supabaseClient.from('notes').select('content').eq('id', PLAN_DEL_TOMB_ID)
+              .limit(1).then(function(res) {
+                let cur = [];
+                try {
+                    const c = res.data && res.data[0] && res.data[0].content;
+                    if (c) {
+                        const p = typeof c === 'string' ? JSON.parse(c) : c;
+                        if (Array.isArray(p)) cur = p.map(String);
+                        else if (p && Array.isArray(p.ids)) cur = p.ids.map(String);
+                    }
+                } catch (e) { cur = []; }
+                // 读-改-写：去重合并，最多保留 500 个 id，防无限膨胀
+                const merged = Array.from(new Set(cur.concat(add))).slice(-500);
+                return supabaseClient.from('notes').upsert({
+                    id: PLAN_DEL_TOMB_ID, content: JSON.stringify(merged),
+                    updated_at: new Date().toISOString()
+                }, { onConflict: 'id' }).then(function(r) {
+                    if (r.error) console.error('[v22.15] 墓碑写入失败:', r.error);
+                    return !r.error;
+                });
+              }).catch(function(e) { console.error('[v22.15] 墓碑写入异常:', e); return false; });
+        }
+        // 【v22.15】带超时的 Promise 兜底：任何云端步骤卡住也不让按钮永久转圈
+        function withTimeout(promise, ms, fallback) {
+            return Promise.race([
+                promise,
+                new Promise(function(resolve) { setTimeout(function() { resolve(fallback); }, ms); })
+            ]);
+        }
         // 重排：读云端 → 排程算法 → 写回（编辑/删除后调用，保证顺延一致）
         function reschedulePlans(changedItems, removedIds, cb) {
             if (!supabaseClient || !getSupabaseConfig()) { if (cb) cb(false); return; }
@@ -8826,6 +8863,17 @@ function renderSettlement(mc) {
             // 【v22.12】不再"先改一行再重排"：旧劈分片段的 seg_min 会把新估时吃掉。
             // 改为先删掉该任务全部旧片段，再把用户填写的估时作为一个完整插单按所选时段重排。
             const removedIds = _deskGroupIds(t);
+            const btn = document.querySelector('button[onclick="saveDeskTask(\'' + id + '\')"]');
+            if (btn && btn.dataset.busy === '1') return;
+            if (btn) { btn.dataset.busy = '1'; btn.disabled = true; btn.textContent = '保存中…'; }
+            const done = function(ok) {
+                if (btn) { btn.disabled = false; btn.textContent = '保存'; delete btn.dataset.busy; }
+                loadDeskTasks(function() {
+                    renderInbox(document.getElementById('mainContent'));
+                    if (typeof _slotsRender === 'function') _slotsRender();
+                    showToast(ok ? '✅ 已保存并重新排程' : '⚠️ 已保存（重排未完成，请稍后刷新）');
+                });
+            };
             const today0 = new Date(); today0.setHours(0, 0, 0, 0);
             const target0 = new Date(String(date).slice(0, 10) + 'T00:00:00');
             const dayOffset = Math.max(0, Math.round((target0 - today0) / 86400000)) || 0;
@@ -8834,26 +8882,35 @@ function renderSettlement(mc) {
                 task_id: t.task_id || null, source: newSource,
                 _anchor: [dayOffset, slot]
             }];
-            reschedulePlans(changed, removedIds, function(ok) {
-                loadDeskTasks(function() {
-                    renderInbox(document.getElementById('mainContent'));
-                    if (typeof _slotsRender === 'function') _slotsRender();
-                    showToast(ok ? '✅ 已保存并重新排程' : '⚠️ 已保存（重排未完成）');
-                });
+            // 【v22.15】旧片段 id 写墓碑，防桌面回推；带 15 秒超时兜底
+            withTimeout(writePlanTombstones(removedIds), 8000, false).then(function() {
+                withTimeout(new Promise(function(resolve) {
+                    reschedulePlans(changed, removedIds, resolve);
+                }), 15000, false).then(done).catch(function() { done(false); });
             });
         }
         function deleteDeskTask(id) {
             const t = _wbDeskTasks.find(function(x) { return x.id === id; });
             if (!t) return;
             if (!confirm('确定删除「' + (t.title || '') + '」这条安排？桌面看板会同步撤销。')) return;
-            // 【v22.12】折叠显示后一行代表整个任务，删除要清掉它的全部旧片段
-            const removedIds = _deskGroupIds(t);
-            reschedulePlans([], removedIds, function(ok) {
+            const btn = document.querySelector('button[onclick="deleteDeskTask(\'' + id + '\')"]');
+            if (btn && btn.dataset.busy === '1') return;   // 防连点：卡住时重复点会产生多份片段
+            if (btn) { btn.dataset.busy = '1'; btn.disabled = true; btn.textContent = '删除中…'; }
+            const done = function(ok) {
+                if (btn) { btn.disabled = false; btn.textContent = '删除'; delete btn.dataset.busy; }
                 loadDeskTasks(function() {
                     renderInbox(document.getElementById('mainContent'));
                     if (typeof _slotsRender === 'function') _slotsRender();
                     showToast(ok ? '🗑️ 已删除，桌面看板将同步撤销' : '⚠️ 删除未完成，请重试');
                 });
+            };
+            // 【v22.12】折叠显示后一行代表整个任务，删除要清掉它的全部旧片段
+            const removedIds = _deskGroupIds(t);
+            // 【v22.15】先写墓碑（失败也继续删），再重排；带 15 秒超时兜底
+            withTimeout(writePlanTombstones(removedIds), 8000, false).then(function() {
+                withTimeout(new Promise(function(resolve) {
+                    reschedulePlans([], removedIds, resolve);
+                }), 15000, false).then(done).catch(function() { done(false); });
             });
         }
 
