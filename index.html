@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<!-- v22.15-delete-tombstone 2026-11-29
+<!-- v22.16-inbox-full-fields 2026-11-29
      修复旧算法把同一任务拆成上午/下午两行：收件箱、日历徽标、周/日时段视图统一折叠展示；
      编辑/删除按整个任务处理，估时不再被旧片段 seg_min 吃掉。
      ------------------------------------------------------------ -->
@@ -712,7 +712,7 @@ v21.51-mobile-split  2026-10-10
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.15">
+    <meta name="app-version" content="22.16">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -837,6 +837,18 @@ body { background:var(--bg); display:flex; height:100vh; overflow:hidden; color:
 .ui22-inbox-item:hover { background:#f1f5f9; border-color:#cbd5e1; }
 .ui22-inbox-title { flex:1; font-size:13px; color:var(--text); }
 .ui22-inbox-time { color:var(--text-tertiary); font-size:12px; }
+/* 【v22.16】待转入任务行内编辑：与桌面看板新增任务卡片同款，可填任务名/项目/积分/估时 */
+.ui22-inbox-edit-row { display:flex; gap:6px; align-items:center; flex-wrap:wrap; padding:8px 10px; border-radius:var(--radius-sm); background:#f8fafc; border:1px solid var(--border); }
+.ui22-inbox-edit-row .form-input { height:32px; padding:4px 8px; font-size:12px; }
+.ui22-inbox-edit-row .ib-title { flex:2; min-width:150px; }
+.ui22-inbox-edit-row .ib-proj { flex:1; min-width:150px; }
+.ui22-inbox-edit-row .ib-score { width:62px; }
+.ui22-inbox-edit-row .ib-est { width:84px; }
+.ui22-addrow.full { flex-wrap:wrap; }
+.ui22-addrow.full .form-input.a-title { flex:2; min-width:180px; }
+.ui22-addrow.full .form-input.a-proj { flex:1; min-width:160px; }
+.ui22-addrow.full .form-input.a-score { flex:0 0 70px; }
+.ui22-addrow.full .form-input.a-est { flex:0 0 92px; }
 
 
 .btn { padding:6px 16px; border-radius:30px; border:1px solid #dde2e8; background:#fff; cursor:pointer; font-size:12px; font-weight:500; transition:all 0.3s; white-space:nowrap; display:inline-flex; align-items:center; gap:5px; color:#334155; }
@@ -8481,47 +8493,94 @@ function renderSettlement(mc) {
               .catch(function(e) { console.error('[v22.6] 收件箱上云异常:', e); });
         }
         // 读云端收件箱：云端有数据则以云端为准并回填本地缓存；云端空则把本地存量迁移上云
+        // 【v22.16】先拉墓碑，过滤已转入/已删项，避免对端旧数据回推复活
         function fetchInboxCloud(cb) {
-            if (!supabaseClient || !getSupabaseConfig()) {
-                _wbInboxCloudReady = true;
-                if (cb) cb(loadInbox());
-                return;
-            }
-            supabaseClient.from('notes').select('content,updated_at').eq('id', INBOX_CLOUD_ID)
-              .then(function(res) {
-                  const remote = [];
-                  if (!res.error && res.data && res.data.length) {
-                      try {
-                          const parsed = JSON.parse(res.data[0].content || '[]');
-                          if (Array.isArray(parsed)) parsed.forEach(function(x) { remote.push(x); });
-                      } catch (e) { console.error('[v22.6] 收件箱解析失败:', e); }
-                  }
-                  const local = loadInbox();
-                  if (remote.length) {
-                      // 云端为准：回填本地缓存（保持两端一致）
-                      localStorage.setItem(INBOX_KEY, JSON.stringify(remote));
-                      updateInboxBadge();
+            const apply = function() {
+                if (!supabaseClient || !getSupabaseConfig()) {
+                    _wbInboxCloudReady = true;
+                    if (cb) cb(filterTombstoned(loadInbox()));
+                    return;
+                }
+                supabaseClient.from('notes').select('content,updated_at').eq('id', INBOX_CLOUD_ID)
+                  .then(function(res) {
+                      const remoteRaw = [];
+                      if (!res.error && res.data && res.data.length) {
+                          try {
+                              const parsed = JSON.parse(res.data[0].content || '[]');
+                              if (Array.isArray(parsed)) parsed.forEach(function(x) { remoteRaw.push(x); });
+                          } catch (e) { console.error('[v22.6] 收件箱解析失败:', e); }
+                      }
+                      const remote = filterTombstoned(remoteRaw);
+                      const local = filterTombstoned(loadInbox());
+                      if (remoteRaw.length) {
+                          // 云端为准：回填本地缓存（保持两端一致）；墓碑过滤掉残留则回写云端清理
+                          localStorage.setItem(INBOX_KEY, JSON.stringify(remote));
+                          if (remote.length !== remoteRaw.length) syncInboxToCloud(remote);
+                          updateInboxBadge();
+                          _wbInboxCloudReady = true;
+                          if (cb) cb(remote);
+                      } else if (local.length) {
+                          // 云端空但本地有 → 迁移上云（首次使用场景）
+                          syncInboxToCloud(local);
+                          _wbInboxCloudReady = true;
+                          if (cb) cb(local);
+                      } else {
+                          _wbInboxCloudReady = true;
+                          if (cb) cb(local);
+                      }
+                  })
+                  .catch(function(e) {
+                      console.error('[v22.6] 收件箱读取失败:', e);
                       _wbInboxCloudReady = true;
-                      if (cb) cb(remote);
-                  } else if (local.length) {
-                      // 云端空但本地有 → 迁移上云（首次使用场景）
-                      syncInboxToCloud(local);
-                      _wbInboxCloudReady = true;
-                      if (cb) cb(local);
-                  } else {
-                      _wbInboxCloudReady = true;
-                      if (cb) cb(local);
-                  }
-              })
-              .catch(function(e) {
-                  console.error('[v22.6] 收件箱读取失败:', e);
-                  _wbInboxCloudReady = true;
-                  if (cb) cb(loadInbox());
-              });
+                      if (cb) cb(filterTombstoned(loadInbox()));
+                  });
+            };
+            fetchInboxTombstones(apply);   // 墓碑就绪后再读列表
         }
         function updateInboxBadge() {
             const b = document.getElementById('inboxBadge');
             if (b) b.textContent = String(loadInbox().length);
+        }
+        // ===== 【v22.16】收件箱删除墓碑：转入/删除写入云端，防止被桌面端旧数据回推复活 =====
+        const INBOX_TOMB_CLOUD_ID = 'inbox_del_tombstones';
+        function loadInboxTombstones() {
+            try { return JSON.parse(localStorage.getItem('wb_inbox_tomb_v1') || '[]') || []; }
+            catch (e) { return []; }
+        }
+        function saveInboxTombstones(ids) {
+            const merged = Array.from(new Set((ids || []).filter(Boolean).map(String))).slice(-500);
+            localStorage.setItem('wb_inbox_tomb_v1', JSON.stringify(merged));
+            if (!supabaseClient || !getSupabaseConfig()) return Promise.resolve(true);
+            return supabaseClient.from('notes').upsert({
+                id: INBOX_TOMB_CLOUD_ID, content: JSON.stringify(merged),
+                updated_at: new Date().toISOString()
+            }, { onConflict: 'id' }).then(function(res) {
+                if (res.error) console.error('[v22.16] 收件箱墓碑上云失败:', res.error);
+                return !res.error;
+            }).catch(function(e) { console.error('[v22.16] 收件箱墓碑异常:', e); return false; });
+        }
+        // 从云端读取墓碑 → 与本地合并（只增不减），并过滤掉已转入/已删项
+        function filterTombstoned(arr) {
+            const tomb = new Set(loadInboxTombstones().map(String));
+            return (arr || []).filter(function(x) { return !tomb.has(String(x.id)); });
+        }
+        // 【v22.16】读云端收件箱时同时拉墓碑，双保险过滤
+        function fetchInboxTombstones(cb) {
+            if (!supabaseClient || !getSupabaseConfig()) { if (cb) cb(loadInboxTombstones()); return; }
+            supabaseClient.from('notes').select('content').eq('id', INBOX_TOMB_CLOUD_ID)
+              .then(function(res) {
+                  let ids = loadInboxTombstones();
+                  if (!res.error && res.data && res.data.length) {
+                      try {
+                          const p = JSON.parse(res.data[0].content || '[]');
+                          if (Array.isArray(p)) ids = ids.concat(p.map(String));
+                      } catch (e) { console.error('[v22.16] 收件箱墓碑解析失败:', e); }
+                  }
+                  const merged = Array.from(new Set(ids.filter(Boolean))).slice(-500);
+                  localStorage.setItem('wb_inbox_tomb_v1', JSON.stringify(merged));
+                  if (cb) cb(merged);
+              })
+              .catch(function(e) { console.error('[v22.16] 收件箱墓碑读取失败:', e); if (cb) cb(loadInboxTombstones()); });
         }
         function addInboxItem() {
             const inp = document.getElementById('inboxInput');
@@ -8531,30 +8590,90 @@ function renderSettlement(mc) {
             if (arr.some(x => (x.title || '').trim() === title)) {
                 showToast('⚠️ 收件箱已有同名任务'); return;   // sameTask 防重
             }
-            arr.push({ id: 'inbox_' + Date.now(), title: title, createdAt: fmtLocal() });
+            const g = function(id) { const el = document.getElementById(id); return el ? String(el.value || '').trim() : ''; };
+            const score = Math.max(1, Math.min(10, parseInt(g('inboxScore'), 10) || 5));
+            const est = Math.max(5, Math.min(6000, parseInt(g('inboxEst'), 10) || 60));
+            const proj = g('inboxProj');   // node:节点 / task:任务 / 空
+            arr.push({ id: 'inbox_' + Date.now(), title: title, score: score, est_min: est,
+                       source: proj || 'inbox', task_id: null, createdAt: fmtLocal() });
             saveInbox(arr);
             inp.value = '';
+            const sEl = document.getElementById('inboxScore'); if (sEl) sEl.value = '5';
+            const eEl = document.getElementById('inboxEst'); if (eEl) eEl.value = '60';
+            const pEl = document.getElementById('inboxProj'); if (pEl) pEl.value = '';
             renderInbox(document.getElementById('mainContent'));
-            showToast('✅ 已收入收件箱');
+            showToast('✅ 已收入收件箱（估时/积分/项目已记录）');
         }
         function deleteInboxItem(id) {
-            saveInbox(loadInbox().filter(x => x.id !== id));
+            const rest = loadInbox().filter(x => String(x.id) !== String(id));
+            saveInbox(rest);                       // 本地 + 云端立即移除
+            saveInboxTombstones([String(id)]);     // 写墓碑，防止对端回推复活
             renderInbox(document.getElementById('mainContent'));
+            showToast('🗑️ 已从收件箱删除');
+        }
+        // 【v22.16】保存行内编辑的字段变更到收件箱项（任务名/项目/积分/估时）
+        function saveInboxFields(id) {
+            const g = function(pref) { const el = document.getElementById(pref + id); return el ? String(el.value || '').trim() : ''; };
+            const title = g('ib_title_');
+            if (!title) { showToast('⚠️ 任务名不能为空'); return; }
+            const arr = loadInbox();
+            const item = arr.find(function(x) { return String(x.id) === String(id); });
+            if (!item) return;
+            item.title = title;
+            item.score = Math.max(1, Math.min(10, parseInt(g('ib_score_'), 10) || 5));
+            item.est_min = Math.max(5, Math.min(6000, parseInt(g('ib_est_'), 10) || 60));
+            item.source = g('ib_proj_') || 'inbox';
+            saveInbox(arr);
+            showToast('✅ 已保存字段');
         }
         // 转入插单队列：写 task_plans（与桌面记插单同一张表），供桌面端排程读取
         function inboxToPlan(id) {
-            const item = loadInbox().find(x => x.id === id);
-            if (!item) return;
-            commitInboxToPlans([{ title: item.title, score: 5, est_min: 60,
-                                  task_id: null, source: 'inbox' }]).then(function(ok) {
+            const btn = document.querySelector('[data-ibtn="' + CSS.escape(String(id)) + '"]');
+            if (btn && btn.dataset.busy) return;
+            if (btn) { btn.disabled = true; btn.dataset.busy = '1'; btn.textContent = '转入中…'; }
+            const finish = function() {
+                if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = '转入安排'; delete btn.dataset.busy; }
+            };
+            const item = loadInbox().find(function(x) { return String(x.id) === String(id); });
+            if (!item) { finish(); return; }
+            // 【v22.16】优先读取行内编辑框的值（用户可能改了但没点保存）
+            const g = function(pref) { const el = document.getElementById(pref + id); return el ? String(el.value || '').trim() : ''; };
+            const title = g('ib_title_') || item.title;
+            const score = Math.max(1, Math.min(10, parseInt(g('ib_score_') || item.score, 10) || 5));
+            const est = Math.max(5, Math.min(6000, parseInt(g('ib_est_') || item.est_min, 10) || 60));
+            const proj = g('ib_proj_') || item.source || 'inbox';
+            if (!title) { finish(); showToast('⚠️ 任务名不能为空'); return; }
+            const payload = { title: title, score: score, est_min: est,
+                              task_id: item.task_id || null, source: proj === 'inbox' ? 'inbox' : proj };
+            withTimeout(commitInboxToPlans([payload]), 15000, false).then(function(ok) {
+                finish();
                 if (ok) {
-                    saveInbox(loadInbox().filter(x => x.id !== id));
+                    const rest = loadInbox().filter(function(x) { return String(x.id) !== String(id); });
+                    saveInbox(rest);                       // 云端为准：先移除
+                    saveInboxTombstones([String(id)]);     // 墓碑：防止桌面旧数据回推
                     renderInbox(document.getElementById('mainContent'));
+                    if (typeof _slotsRender === 'function') _slotsRender();
                     showToast('✅ 已转入今日安排（桌面端可见）');
                 } else {
-                    showToast('⚠️ 云端未配置，转入仅本地');
+                    showToast('⚠️ 转入未完成，请检查网络后重试（收件箱项已保留）');
                 }
-            });
+            }).catch(function(e) { console.error('[v22.16] 转入异常:', e); finish(); showToast('⚠️ 转入异常，请重试'); });
+        }
+        // 【v22.16】待转入任务行内编辑 HTML（任务名 / 关联项目下拉 / 积分 / 估时 + 转入/删除）
+        function inboxRowHtml(x) {
+            const id = esc(String(x.id || ''));
+            const projVal = String(x.source || 'inbox');
+            const projKind = projVal.indexOf('node:') === 0 ? 'node' : (projVal.indexOf('task:') === 0 ? 'task' : '');
+            const bare = (projVal === 'inbox' || projVal === 'new') ? '' : (projKind ? projVal.slice(projKind.length + 1) : projVal);
+            const selOpts = _deskProjectOptions(bare, projKind);
+            return '<div class="ui22-inbox-edit-row">'
+                + '<input class="form-input ib-title" id="ib_title_' + id + '" value="' + esc(x.title || '') + '" placeholder="任务名">'
+                + '<select class="form-input ib-proj" id="ib_proj_' + id + '" title="关联项目（项目节点/任务）">' + selOpts + '</select>'
+                + '<input class="form-input ib-score" type="number" min="1" max="10" id="ib_score_' + id + '" value="' + (x.score || 5) + '" title="积分">'
+                + '<input class="form-input ib-est" type="number" min="5" max="6000" step="5" id="ib_est_' + id + '" value="' + (x.est_min || 60) + '" title="估时(分钟)">'
+                + '<button class="btn btn-sm btn-primary" data-ibtn="' + id + '" onclick="inboxToPlan(\'' + id + '\')">转入安排</button>'
+                + '<button class="btn btn-xs btn-ghost" onclick="deleteInboxItem(\'' + id + '\')">删除</button>'
+                + '</div>';
         }
         // 【v22.12】折叠旧算法留下的「同一任务上午+下午各一行」脏片段。
         // 只有剩余总时长能放进首个片段所在时段时才折叠；长任务跨时段行为不变。
@@ -8915,21 +9034,15 @@ function renderSettlement(mc) {
         }
 
         function renderInbox(mc) {
-            const arr = loadInbox();
+            const arr = filterTombstoned(loadInbox());   // 【v22.16】初始渲染也过滤墓碑，避免闪现已转入项
+            localStorage.setItem(INBOX_KEY, JSON.stringify(arr));
             const c = mc || document.getElementById('mainContent');
             // 【v22.6】先从云端拉收件箱（与桌面看板同一份数据），拉到后重绘列表
             fetchInboxCloud(function(remote) {
                 const host = document.getElementById('inboxLocalHost');
                 if (!host) return;
                 host.innerHTML = remote.length
-                    ? '<div class="ui22-inbox-list">' + remote.map(function(x) {
-                        return '<div class="ui22-inbox-item">'
-                            + '<span class="ui22-inbox-title">' + esc(x.title) + '</span>'
-                            + '<span class="ui22-inbox-time">' + esc(x.createdAt || '') + '</span>'
-                            + '<button class="btn btn-sm btn-primary" onclick="inboxToPlan(\'' + esc(x.id) + '\')">转入安排</button>'
-                            + '<button class="btn btn-xs btn-ghost" onclick="deleteInboxItem(\'' + esc(x.id) + '\')">删除</button>'
-                            + '</div>';
-                    }).join('') + '</div>'
+                    ? '<div class="ui22-inbox-list">' + remote.map(inboxRowHtml).join('') + '</div>'
                     : '<div class="empty-state">收件箱是空的，先记几个碎片任务吧</div>';
                 updateInboxBadge();
             });
@@ -8939,10 +9052,14 @@ function renderSettlement(mc) {
                 <div class="page-header"><h2>📥 收件箱</h2>
                   <span style="color:var(--text-secondary);font-size:13px;">碎片任务先收进来，转出后进入今日安排（桌面端可见）</span></div>
                 <div class="card">
-                  <div class="card-header"><h3>✍️ 记一笔</h3></div>
-                  <div class="ui22-addrow">
-                    <input id="inboxInput" class="form-input" placeholder="记下一个碎片任务…"
+                  <div class="card-header"><h3>✍️ 记一笔</h3>
+                    <span style="color:var(--text-tertiary);font-size:12px;">碎片任务一次记全：任务名 / 关联项目 / 积分 / 估时，转入时还能再改</span></div>
+                  <div class="ui22-addrow full">
+                    <input id="inboxInput" class="form-input a-title" placeholder="记下一个碎片任务…"
                       onkeydown="if(event.key==='Enter')addInboxItem()">
+                    <select id="inboxProj" class="form-input a-proj" title="关联项目（项目节点/任务）">${_deskProjectOptions('', '')}</select>
+                    <input id="inboxScore" class="form-input a-score" type="number" min="1" max="10" value="5" title="积分">
+                    <input id="inboxEst" class="form-input a-est" type="number" min="5" max="6000" step="5" value="60" title="估时(分钟)">
                     <button class="btn btn-primary" onclick="addInboxItem()">＋ 收入</button>
                   </div>
                 </div>
@@ -8960,13 +9077,10 @@ function renderSettlement(mc) {
                 </div>
                 <div class="card">
                   <div class="card-header"><h3>📋 待转入任务</h3><span class="tag">${arr.length} 条</span></div>
-                  <div id="inboxLocalHost">${arr.length ? '<div class="ui22-inbox-list">' + arr.map(x => `
-                    <div class="ui22-inbox-item">
-                      <span class="ui22-inbox-title">${esc(x.title)}</span>
-                      <span class="ui22-inbox-time">${esc(x.createdAt || '')}</span>
-                      <button class="btn btn-sm btn-primary" onclick="inboxToPlan('${x.id}')">转入安排</button>
-                      <button class="btn btn-xs btn-ghost" onclick="deleteInboxItem('${x.id}')">删除</button>
-                    </div>`).join('') + '</div>' : '<div class="empty-state">收件箱是空的，先记几个碎片任务吧</div>'}</div>
+                  <div style="font-size:12px;color:var(--text-secondary,#64748b);margin-bottom:10px;">
+                    可直接改任务名 / 关联项目 / 积分 / 估时，改完点「转入安排」写入今日安排（桌面端同步可见）。
+                  </div>
+                  <div id="inboxLocalHost">${arr.length ? '<div class="ui22-inbox-list">' + arr.map(inboxRowHtml).join('') + '</div>' : '<div class="empty-state">收件箱是空的，先记几个碎片任务吧</div>'}</div>
                 </div>
                 <div class="card">
                   <div class="card-header"><h3>🖥️ 桌面看板新增的任务</h3>
