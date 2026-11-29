@@ -1,4 +1,16 @@
 <!DOCTYPE html>
+<!-- v22.20-perf-and-correctness 2026-11-29
+     ① 报告编辑器不再覆盖手工编辑：手工字段打标记，自动字段只在未手工编辑时生成；
+        切换周报/月报页签不把自动展示值写回内容。
+     ② 编辑器加「套用五段式」按钮（方案B：默认模板不变，用户主动点才替换）。
+     ③ 计划写入（删除/保存/转入）后清日历缓存并强制刷新，杜绝“删了还显示、插了看不见”。
+     ④ 报告字段输入防抖 400ms + 失焦立即落盘；内存态即时更新。
+     ⑤ 收件箱云端读取 60 秒节流，本地写入后乐观渲染不回读，消除竞态。
+     ⑥ 软刷新指纹补上 reportContents/reportTemplates/收件箱/长期完成度。
+     ⑦ 月报页点「生成周报草稿」自动切回周报。
+     ⑧ 两个 1 秒定时器合并为一个，仅在文本变化时写 DOM。
+     ⑨ 输入中自动重绘保留 contenteditable 字段的焦点与选区（按 data-field）。
+     ------------------------------------------------------------ -->
 <!-- v22.19-inbox-report-merge 2026-11-29
      ① 收件箱「本周周报·五段式草稿」直接合并到「报告模板编辑器」：收件箱只在「记一笔」留入口按钮，
         生成/编辑/导出/历史全部在编辑器内完成；共用 reportTemplates.weekly / reportContents.weekly
@@ -727,7 +739,7 @@ v21.51-mobile-split  2026-10-10
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.19">
+    <meta name="app-version" content="22.20">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -2039,8 +2051,55 @@ function _restoreLogDraft(draft) {
 // 1) 保住尚未保存的日志草稿 2) 恢复原焦点与光标位置。
 // 之前的实现是"检测到正在输入就跳过刷新"，结果是用户停在输入框里时，
 // 自动同步拉到了新数据也刷不出来，只能手动 Ctrl+Shift+R 强刷。
+// 【v22.20 #9】报告字段是 contenteditable 且没有 id：按 data-field + 字符偏移保存/恢复选区。
+// 旧版只保护 textarea 和带 id 的元素，自动同步重绘后光标消失（内容不丢但打断输入）。
+function _captureEditableSelection() {
+    try {
+        const ae = document.activeElement;
+        if (!ae || !ae.isContentEditable || !ae.dataset || !ae.dataset.field) return null;
+        const snap = { field: ae.dataset.field, start: 0, end: 0 };
+        const sel = window.getSelection();
+        if (!sel || !sel.rangeCount) return snap;
+        const r = sel.getRangeAt(0);
+        if (!ae.contains(r.startContainer)) return snap;
+        const pre = document.createRange();
+        pre.selectNodeContents(ae);
+        const off = function(node, o) { pre.setEnd(node, o); return pre.toString().length; };
+        snap.start = off(r.startContainer, r.startOffset);
+        snap.end = off(r.endContainer, r.endOffset);
+        return snap;
+    } catch (e) { return null; }
+}
+function _restoreEditableSelection(snap) {
+    if (!snap) return;
+    try {
+        const host = document.getElementById('reportPreviewContent') || document.getElementById('weeklyDraftBody');
+        if (!host) return;
+        const el = Array.from(host.querySelectorAll('[contenteditable="true"]')).find(x => x.dataset && x.dataset.field === snap.field);
+        if (!el) return;
+        const posNode = function(pos) {
+            const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null, false);
+            let node, left = pos, last = null;
+            while ((node = walker.nextNode())) {
+                const len = node.nodeValue.length;
+                if (left <= len) return { node: node, off: left };
+                left -= len; last = node;
+            }
+            return last ? { node: last, off: last.nodeValue.length } : null;
+        };
+        const a = posNode(Math.min(snap.start, snap.end));
+        const z = posNode(Math.max(snap.start, snap.end));
+        if (!a || !z) { el.focus(); return; }
+        const r = document.createRange();
+        r.setStart(a.node, a.off); r.setEnd(z.node, z.off);
+        const s = window.getSelection();
+        s.removeAllRanges(); s.addRange(r);
+        el.focus();
+    } catch (e) {}
+}
 function safeRenderPage(page) {
     const draft = _captureLogDraft();
+    const editableSel = _captureEditableSelection();   // 【v22.20 #9】
     const ae = document.activeElement;
     const aeId = (ae && ae.id) ? ae.id : null;
     let s = null, e2 = null;
@@ -2049,6 +2108,7 @@ function safeRenderPage(page) {
     }
     try { renderPage(page); } catch (err) { console.error('渲染失败:', err); }
     _restoreLogDraft(draft);
+    _restoreEditableSelection(editableSel);   // 【v22.20 #9】先恢复 contenteditable 选区（无 id 的字段）
     if (aeId) {
         try {
             const el = document.getElementById(aeId);
@@ -5549,21 +5609,42 @@ appData.reportHistory = appData.reportHistory.filter(r => r && r.id);
             return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) +
                  ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
         }
+        // 【v22.20 #8】两个 1 秒定时器合并为一个；只在文本变化时写 DOM，
+        // 且版本区改为 textContent 更新时钟 span，不再每秒 innerHTML 重建整块。
+        let _lastVerClockText = '';
+        let _lastTopClockText = '';
         function renderVersionBadge() {
             var el = document.getElementById('sidebarVer');
             if (!el) return;
             try {
                 var m = document.querySelector('meta[name="app-version"]');
                 var ver = m ? (m.getAttribute('content') || '') : '';
-                el.innerHTML = '<b>v' + esc(ver) + '</b> · ' + esc(_verClockText());
+                var t = _verClockText();
+                el.innerHTML = '<b>v' + esc(ver) + '</b> · <span id="sidebarVerClock">' + esc(t) + '</span>';
+                _lastVerClockText = t;
             } catch (e) {
                 el.textContent = '版本未知';
             }
         }
         // 【v22.9】脚本位于 body 末尾，DOM 已就绪 → 直接渲染一次
         try { renderVersionBadge(); } catch (e) { console.warn('版本标识渲染失败', e); }
-        // 【v22.17】每秒刷新当前时间，左下角时钟不再静止
-        try { setInterval(function() { renderVersionBadge(); }, 1000); } catch (e) {}
+        function _tickClock() {
+            try {
+                const t = _verClockText();
+                if (t !== _lastVerClockText) {
+                    _lastVerClockText = t;
+                    const span = document.getElementById('sidebarVerClock');
+                    if (span) span.textContent = t;
+                }
+                const top = document.getElementById('currentTime');
+                if (top) {
+                    const t2 = new Date().toLocaleString('zh-CN');
+                    if (t2 !== _lastTopClockText) { _lastTopClockText = t2; top.textContent = t2; }
+                }
+            } catch (e) {}
+        }
+        // 【v22.20 #8】全页唯一的 1 秒定时器，同时驱动左下角与顶部时钟
+        try { setInterval(_tickClock, 1000); } catch (e) {}
         function setSync(key, type) { return updateSyncStatus(SYNC_MSG[key] || key, type); }
         // 【v22.8】同步看门狗：一次网络挂起会让状态永远停在「同步中」，
         // 用户以为坏了。超过阈值仍是「同步中」就自动复位（本地数据始终保留）。
@@ -5845,6 +5926,14 @@ async function manualSync() {
                     push(t.id || ''); push(t.completed ? '1' : '0');
                     push(t.completedDate || ''); push(t.title || ''); push(t.dueDate || '');
                 });
+                // 【v22.20 #6】补上报告内容/模板、收件箱、长期完成度：
+                // 原来指纹只含 projects/tasks，云端改了报告和收件箱后 30 秒内不会重绘对应页面。
+                push(JSON.stringify(appData.reportContents || {}));
+                push(JSON.stringify(appData.reportTemplates || {}));
+                try {
+                    push(localStorage.getItem('wb_inbox_v1') || '[]');
+                    push(localStorage.getItem('wb_long_progress_v1') || '{}');
+                } catch (e) { push(''); }
                 return String(h);
             } catch (e) {
                 return 'err';
@@ -5854,7 +5943,8 @@ async function manualSync() {
         function renderPageSoft(page, force) {
             if (page === 'calendar') {
                 if (calViewMode === 'week' || calViewMode === 'day') {
-                    if (typeof _slotsRender === 'function') _slotsRender();
+                    // 【v22.20 #3】同步触发的软刷新带 force 时强制拉云端，普通轮询仍走缓存
+                    if (typeof _slotsRender === 'function') _slotsRender(force);
                 } else {
                     refreshFullCalendar();
                 }
@@ -8739,14 +8829,14 @@ function renderSettlement(mc) {
             const sEl = document.getElementById('inboxScore'); if (sEl) sEl.value = '5';
             const eEl = document.getElementById('inboxEst'); if (eEl) eEl.value = '60';
             const pEl = document.getElementById('inboxProj'); if (pEl) pEl.value = '';
-            renderInbox(document.getElementById('mainContent'));
+            renderInbox(document.getElementById('mainContent'), { skipCloud: true });   // 【v22.20 #5】乐观渲染，不回读
             showToast('✅ 已收入收件箱（估时/积分/项目已记录）');
         }
         function deleteInboxItem(id) {
             const rest = loadInbox().filter(x => String(x.id) !== String(id));
             saveInbox(rest);                       // 本地 + 云端立即移除
             saveInboxTombstones([String(id)]);     // 写墓碑，防止对端回推复活
-            renderInbox(document.getElementById('mainContent'));
+            renderInbox(document.getElementById('mainContent'), { skipCloud: true });   // 【v22.20 #5】乐观渲染
             showToast('🗑️ 已从收件箱删除');
         }
         // 【v22.16】保存行内编辑的字段变更到收件箱项（任务名/项目/积分/估时）
@@ -8789,8 +8879,10 @@ function renderSettlement(mc) {
                     const rest = loadInbox().filter(function(x) { return String(x.id) !== String(id); });
                     saveInbox(rest);                       // 云端为准：先移除
                     saveInboxTombstones([String(id)]);     // 墓碑：防止桌面旧数据回推
-                    renderInbox(document.getElementById('mainContent'));
-                    if (typeof _slotsRender === 'function') _slotsRender();
+                    renderInbox(document.getElementById('mainContent'), { skipCloud: true });   // 【v22.20 #5】乐观渲染
+                    // 【v22.20 #3】写入后清缓存并强制刷新，避免日历 45 秒内看不到新插单
+                    _slotsInvalidateCache();
+                    if (typeof _slotsRender === 'function') _slotsRender(true);
                     showToast('✅ 已转入今日安排（桌面端可见）');
                 } else {
                     showToast('⚠️ 转入未完成，请检查网络后重试（收件箱项已保留）');
@@ -9127,7 +9219,9 @@ function renderSettlement(mc) {
                 if (btn) { btn.disabled = false; btn.textContent = '保存'; delete btn.dataset.busy; }
                 loadDeskTasks(function() {
                     renderInbox(document.getElementById('mainContent'));
-                    if (typeof _slotsRender === 'function') _slotsRender();
+                    // 【v22.20 #3】保存改估时/时段后立即让日历缓存失效
+                    _slotsInvalidateCache();
+                    if (typeof _slotsRender === 'function') _slotsRender(true);
                     showToast(ok ? '✅ 已保存并重新排程' : '⚠️ 已保存（重排未完成，请稍后刷新）');
                 });
             };
@@ -9185,7 +9279,9 @@ function renderSettlement(mc) {
             }
             const cntEl = document.getElementById('inboxDeskCount');
             if (cntEl) cntEl.textContent = _wbDeskTasks.length + ' 条';
-            if (typeof _slotsRender === 'function') _slotsRender();
+            // 【v22.20 #3】乐观删除同时让日历缓存失效，切到周/日视图不会看到已删任务
+            _slotsInvalidateCache();
+            if (typeof _slotsRender === 'function') _slotsRender(true);
             if (btn) { btn.disabled = false; btn.textContent = '删除'; delete btn.dataset.busy; }
             showToast('🗑️ 已删除，正在同步撤销…');
             // ② 后台异步：墓碑+重排并行，不阻塞 UI；写墓碑后再重排保证桌面不回推
@@ -9198,19 +9294,29 @@ function renderSettlement(mc) {
             }).catch(function(e) { console.error('[v22.17] 删除后台异常:', e); });
         }
 
-        function renderInbox(mc) {
+        // 【v22.20 #5】收件箱云端读取节流：60 秒内复用上次结果，避免每次切页都打 2 次 notes 请求。
+        let _inboxCloudFetchedAt = 0;
+        let _deskTasksFetchedAt = 0;
+        function renderInbox(mc, opts) {
+            opts = opts || {};
             const arr = filterTombstoned(loadInbox());   // 【v22.16】初始渲染也过滤墓碑，避免闪现已转入项
             localStorage.setItem(INBOX_KEY, JSON.stringify(arr));
             const c = mc || document.getElementById('mainContent');
-            // 【v22.6】先从云端拉收件箱（与桌面看板同一份数据），拉到后重绘列表
-            fetchInboxCloud(function(remote) {
-                const host = document.getElementById('inboxLocalHost');
-                if (!host) return;
-                host.innerHTML = remote.length
-                    ? '<div class="ui22-inbox-list">' + remote.map(inboxRowHtml).join('') + '</div>'
-                    : '<div class="empty-state">收件箱是空的，先记几个碎片任务吧</div>';
-                updateInboxBadge();
-            });
+            const _now = Date.now();
+            // 【v22.20 #5】本地写入（记一笔/删除/转入）后不立即回读云端：
+            // 原实现 upsert 刚发起就 fetch，可能拉到写入前的旧数据，把新项冲掉或让已删项复活。
+            const skipCloud = !!opts.skipCloud;
+            if (!skipCloud && (!_inboxCloudFetchedAt || _now - _inboxCloudFetchedAt >= 60000)) {
+                fetchInboxCloud(function(remote) {
+                    _inboxCloudFetchedAt = Date.now();
+                    const host = document.getElementById('inboxLocalHost');
+                    if (!host) return;
+                    host.innerHTML = remote.length
+                        ? '<div class="ui22-inbox-list">' + remote.map(inboxRowHtml).join('') + '</div>'
+                        : '<div class="empty-state">收件箱是空的，先记几个碎片任务吧</div>';
+                    updateInboxBadge();
+                });
+            }
             // 【v22.11】桌面看板任务回填：必须在 c.innerHTML 重建 DOM 之后执行，
             // 否则异步回调会渲染到即将被覆盖的旧 DOM（表现为"桌面新增任务不显示/显示旧数据"）。
             c.innerHTML = `
@@ -9252,7 +9358,8 @@ function renderSettlement(mc) {
                   <div id="reasonStatsBody" style="color:var(--text-secondary);font-size:13px;">加载中…</div>
                 </div>`;
             // 【v22.11】DOM 重建完成后再异步拉取并回填桌面任务（修复竞态）
-            loadDeskTasks(function() {
+            // 【v22.20 #5】60 秒内重复切页直接用内存态，减少 task_plans 查询；本地写入后同样不回读。
+            const paintDeskHost = function() {
                 const host = document.getElementById('inboxDeskHost');
                 const cntEl = document.getElementById('inboxDeskCount');
                 if (cntEl) cntEl.textContent = _wbDeskTasks.length + ' 条';
@@ -9260,7 +9367,15 @@ function renderSettlement(mc) {
                 host.innerHTML = _wbDeskTasks.length
                     ? '<div class="ui22-inbox-list">' + _wbDeskTasks.map(_deskRowHtml).join('') + '</div>'
                     : '<div class="empty-state">桌面看板还没有新增任务。在桌面点「记插单」→ 新建任务，这里就会同步出现。</div>';
-            });
+            };
+            if (skipCloud || (_deskTasksFetchedAt && _now - _deskTasksFetchedAt < 60000)) {
+                paintDeskHost();
+            } else {
+                loadDeskTasks(function() {
+                    _deskTasksFetchedAt = Date.now();
+                    paintDeskHost();
+                });
+            }
             updateInboxBadge();
             // 【v22.19】周报速填区从共享的 reportContents.weekly 渲染（与模板编辑器同源）
             renderWeeklyDraftBody();
@@ -9687,6 +9802,12 @@ function renderSettlement(mc) {
         let _wbSlotsPlanCache = {};   // key: startStr|endStr -> {map, at}
         let _wbSlotsInflight = null;  // 正在拉取的 range key
         const _SLOT_CACHE_TTL = 45000;
+        // 【v22.20 #3】任何计划写入（删除/保存/转入）后必须让 45 秒缓存失效，
+        // 否则切回日历仍画旧网格，表现为“删了还显示、插了看不见”。
+        function _slotsInvalidateCache() {
+            _wbSlotsPlanCache = {};
+            _wbSlotsInflight = null;
+        }
         function _slotsRender(force) {
             const host = document.getElementById('slotGridHost');
             if (!host) return;
@@ -10585,7 +10706,8 @@ function renderWeeklyDraftBody() {
     host.innerHTML = weeklyDraftFields().map(function(f) {
         return '<div class="wk-title">【' + esc(f) + '】</div>'
             + '<div class="wk-content" contenteditable="true" data-field="' + escAttr(f) + '"'
-            + ' oninput="onReportFieldInput(this)">' + reportContentToSafeHtml(ct[f] || '') + '</div>';
+            + ' oninput="onReportFieldInput(this)" onblur="flushReportContentFlush()">'
+            + reportContentToSafeHtml(ct[f] || '') + '</div>';
     }).join('') + '<div class="wk-tip">💡 点击内容直接修改，自动保存到周报模板内容；「模板编辑器」可调整字段、保存历史报告。</div>';
 }
 function weeklyPeriodText() {
@@ -10609,9 +10731,31 @@ function openWeeklyTemplateEditor() {
     navigateTo('report-template');
     showToast('已打开周报模板编辑器，字段与内容与收件箱周报共用');
 }
+// 【v22.20 #2】方案B：默认模板不动，用户主动点「套用五段式」才把周报字段换成五段式。
+const FIVE_PART_WEEKLY_FIELDS = ['本周完成', '关键进展', '未完成与原因', '下周三件事', '卡点与求助'];
+function applyFivePartTemplate() {
+    window._reportType = 'weekly';   // 在月报页点也能用：先切回周报
+    if (!appData.reportTemplates) appData.reportTemplates = { weekly: [], monthly: [] };
+    const ct = weeklyDraftContents();
+    FIVE_PART_WEEKLY_FIELDS.forEach(function(f) { if (ct[f] === undefined) ct[f] = ''; });
+    appData.reportTemplates.weekly = FIVE_PART_WEEKLY_FIELDS.slice();
+    unmarkReportFields('weekly', FIVE_PART_WEEKLY_FIELDS);  // 让五段式字段能自动生成内容
+    saveData();
+    renderReportTemplate(document.getElementById('mainContent'));
+    showToast('✅ 已套用五段式周报模板（旧字段内容仍保留，只是不再显示）');
+    return appData.reportTemplates.weekly.slice();
+}
 function generateFivePartWeekly() {
+    // 【v22.20 #7】按钮常驻编辑器顶部；在月报页点它要先切回周报，
+    // 否则只写了周报数据、预览仍显示月报，用户以为按钮没反应。
+    if ((window._reportType || 'weekly') !== 'weekly') {
+        window._reportType = 'weekly';
+        renderReportTemplate(document.getElementById('mainContent'));
+    }
     const ct = weeklyDraftContents();
     const fs = weeklyDraftFields();
+    // 【v22.20 #1】显式点“生成草稿”才允许覆盖手工内容，并清掉手工标记
+    unmarkReportFields('weekly', fs);
     fs.forEach(function(f) { ct[f] = generateReportContent('weekly', f); });
     window._weeklyDraft = weeklyDraftText();
     saveData();
@@ -10636,9 +10780,16 @@ function exportWeeklyDraft() {
 
 // 【v22 3.4】基于 task_plans.reason 统计近14天分布，可点原因下钻
 const REASON_COLORS = { '等待确认':'#dc2626', '临时突发':'#ea580c', '卡住':'#0891b2', '沟通偏差':'#7c3aed', '其他':'#64748b' };
-function renderReasonStats() {
+function renderReasonStats(force) {
     const body = document.getElementById('reasonStatsBody');
     if (!body) return;
+    // 【v22.20 #5】近14天原因分析缓存 60 秒：切页/保存/删除不再重复查 task_plans
+    const _rsNow = Date.now();
+    if (!force && window._reasonStatsCache && _rsNow - window._reasonStatsCache.at < 60000) {
+        body.innerHTML = window._reasonStatsCache.html;
+        window._reasonDetails = window._reasonStatsCache.details;
+        return;
+    }
     if (!supabaseClient || !getSupabaseConfig()) {
         body.innerHTML = '未配置云同步，暂无统计数据'; return;
     }
@@ -10655,7 +10806,11 @@ function renderReasonStats() {
             (details[r.reason] = details[r.reason] || []).push(r.title || '（无标题）');
         });
         const keys = Object.keys(counts).sort((a,b)=>counts[b]-counts[a]);
-        if (!keys.length) { body.innerHTML = '<span style="color:var(--text-tertiary);">近14天暂无未完成记录</span>'; return; }
+        if (!keys.length) {
+            body.innerHTML = '<span style="color:var(--text-tertiary);">近14天暂无未完成记录</span>';
+            window._reasonStatsCache = { at: Date.now(), html: body.innerHTML, details: details };
+            return;
+        }
         const max = Math.max.apply(null, keys.map(k=>counts[k]));
         body.innerHTML = keys.map(function(k) {
             const pct = Math.round(counts[k]/max*100);
@@ -10666,6 +10821,8 @@ function renderReasonStats() {
                 <div style="width:${pct}%;height:6px;background:${REASON_COLORS[k]||'#64748b'};border-radius:3px;"></div></div></div>`;
         }).join('') + '<div style="font-size:11px;color:var(--text-tertiary);margin-top:6px;">点击原因查看明细</div>';
         window._reasonDetails = details;
+        // 【v22.20 #5】缓存结果，60 秒内复用
+        window._reasonStatsCache = { at: Date.now(), html: body.innerHTML, details: details };
       }).catch(function(e){ body.textContent = '统计异常：' + (e && e.message ? e.message : ''); });
 }
 function showReasonDetail(reason) {
@@ -11484,6 +11641,7 @@ function renderReportTemplate(mc) {
                 </div>
                 <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;align-items:center;">
                     <span class="tag" style="background:#e8f1fa;color:#1a3a5c;">📅 收件箱周报已合并至此</span>
+                    <button class="btn btn-sm" style="background:#0d9488;color:white;" onclick="applyFivePartTemplate()">🧩 套用五段式</button>
                     <button class="btn btn-sm btn-info" onclick="generateFivePartWeekly()">⚡ 生成周报草稿</button>
                     <button class="btn btn-sm" style="background:#1a3a5c;color:white;" onclick="exportWeeklyDraft()">📤 导出周报文本</button>
                 <span style="font-size:11px;color:#6c7a94;">💡 下方字段可直接编辑，生成/导出与周报共用同一份内容</span>
@@ -11558,19 +11716,64 @@ function renderReportTemplate(mc) {
             }
         }
 
+        // 【v22.20 #4】报告字段输入落盘防抖：内存态即时更新，localStorage 最多每 400ms 写一次。
+        let _reportFlushTimer = null;
+        let _reportFlushDirty = false;
+        function scheduleReportContentFlush() {
+            _reportFlushDirty = true;
+            if (_reportFlushTimer) return;
+            _reportFlushTimer = setTimeout(function() {
+                _reportFlushTimer = null;
+                if (!_reportFlushDirty) return;
+                _reportFlushDirty = false;
+                saveData();
+            }, 400);
+        }
+        function flushReportContentFlush() {
+            if (_reportFlushTimer) { clearTimeout(_reportFlushTimer); _reportFlushTimer = null; }
+            if (_reportFlushDirty) { _reportFlushDirty = false; saveData(); }
+        }
+
+        // 【v22.20 #1】手工编辑标记：自动字段不再覆盖用户自己写的内容。
+        // 背景：v21.53 为“防上周缓存”让 isAutoReportField 每次刷新都重新生成，
+        // 导致手工编辑→切月报→切回→保存后，手工内容被自动文本静默冲掉。
+        function ensureReportManualFlags() {
+            if (!appData.reportManualFlags) appData.reportManualFlags = { weekly: {}, monthly: {} };
+            if (!appData.reportManualFlags.weekly) appData.reportManualFlags.weekly = {};
+            if (!appData.reportManualFlags.monthly) appData.reportManualFlags.monthly = {};
+            return appData.reportManualFlags;
+        }
+        function isManualReportField(type, field) {
+            const f = ensureReportManualFlags();
+            return !!(f[type] && f[type][field]);
+        }
+        function markReportFieldManual(type, field) {
+            ensureReportManualFlags()[type][field] = true;
+        }
+        function unmarkReportFields(type, fields) {
+            const f = ensureReportManualFlags();
+            (fields || []).forEach(function(x) { if (f[type]) delete f[type][x]; });
+        }
+
         // 【v21.25】报告字段输入统一入口：改为存纯文本（innerText），从源头不再写入 HTML
         function onReportFieldInput(el) {
             if (!el) return;
             const type = window._reportType || 'weekly';
             const field = el.dataset ? el.dataset.field : null;
             if (!field) return;
-            saveReportContentField(type, field, el.innerText || '');
+            // 【v22.20 #4】内存态即时更新；落盘交给防抖（失焦立即落盘）
+            if (!appData.reportContents) appData.reportContents = { weekly: {}, monthly: {} };
+            if (!appData.reportContents[type]) appData.reportContents[type] = {};
+            appData.reportContents[type][field] = el.innerText || '';
+            markReportFieldManual(type, field);
+            scheduleReportContentFlush();
         }
 
         function saveReportContentField(type, field, content) {
             if (!appData.reportContents) appData.reportContents = { weekly: {}, monthly: {} };
             if (!appData.reportContents[type]) appData.reportContents[type] = {};
             appData.reportContents[type][field] = content;
+            markReportFieldManual(type, field);
             saveData();
         }
 
@@ -11582,11 +11785,14 @@ function renderReportTemplate(mc) {
             const fieldContents = preview.querySelectorAll('.field-content');
             fieldContents.forEach(el => {
                 const field = el.dataset.field;
-                if (field) {
-                    // 【v21.25】存纯文本，不再把 contenteditable 的 HTML 写进数据（防存储型 XSS）
+                if (field && isManualReportField(type, field)) {
+                    // 【v22.20 #1】只回写手工编辑过的字段：自动生成的展示值不写回共享内容，
+                    // 避免切换周报/月报页签时把用户内容冲掉。
+                    // 【v21.25】存纯文本，不写 contenteditable 的 HTML（防存储型 XSS）
                     appData.reportContents[type][field] = el.innerText || '';
                 }
             });
+            flushReportContentFlush();   // 【v22.20 #4】把在飞防抖一并落盘
             saveData();
             showToast('✅ 报告内容已保存');
         }
@@ -11599,6 +11805,7 @@ function renderReportTemplate(mc) {
                 fields.forEach(f => {
                     appData.reportContents[type][f] = '';
                 });
+                unmarkReportFields(type, fields);   // 【v22.20 #1】清空后允许自动生成
                 saveData();
                 previewReportFromEditor();
                 showToast('✅ 内容已清空');
@@ -11649,17 +11856,21 @@ function previewReportFromEditor() {
         return ['项目概况','完成进度','工作日志','本周工作内容','本月工作内容','下周计划','下月计划','存在问题','风险','阻碍','逾期'].some(k => f.includes(k));
     };
     fields.forEach(f => {
+        // 【v22.20 #1】手工编辑过的字段始终用自己的内容；只有未手工编辑的字段才自动生成/刷新。
+        const manual = isManualReportField(type, f);
         let content = contents[f] || '';
-        if (!content || content.trim() === '' || isAutoReportField(f)) {
+        if (!manual && (!content || content.trim() === '' || isAutoReportField(f))) {
             content = generateReportContent(type, f);
         }
         const formattedContent = reportContentToSafeHtml(content);
         sectionsHtml += `
             <div class="field-title" style="font-weight:600;color:var(--primary);margin-top:4px;border-bottom:1px solid #e9ecef;padding-bottom:2px;font-size:13px;">【${esc(f)}】</div>
-            <div class="field-content" 
-                 contenteditable="true" 
+            <div class="field-content"
+                 contenteditable="true"
                  data-field="${escAttr(f)}"
+                 data-manual="${manual ? '1' : '0'}"
                  oninput="onReportFieldInput(this)"
+                 onblur="flushReportContentFlush()"
                  style="margin:1px 0 4px 0;padding:2px 8px;min-height:22px;border-radius:4px;background:#fff;border:1px solid #e9ecef;font-size:12px;line-height:1.5;">
                 ${formattedContent || '点击输入内容...'}
             </div>
@@ -12700,8 +12911,8 @@ grant insert, select, delete on public.snapshots to anon;</pre>
         // ============================================================
         // 时钟
         // ============================================================
-        function updateClock() { document.getElementById('currentTime').textContent = new Date().toLocaleString('zh-CN'); }
-        setInterval(updateClock, 1000);
+        // 【v22.20 #8】不再单独起 1 秒定时器，统一由 _tickClock 驱动
+        function updateClock() { _tickClock(); }
         updateClock();
 
         // ============================================================
