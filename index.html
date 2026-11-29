@@ -1,4 +1,8 @@
 <!DOCTYPE html>
+<!-- v22.18-longtask-every-workday 2026-11-29
+     ★ 长期任务不再受 endDate 限制：未完成任务从 startDate 起「每个工作日」自动排入上午/下午，
+       直到任务完成；当天有插单时仍按剩余容量自动压缩长期任务。两端同规则。
+     ------------------------------------------------------------ -->
 <!-- v22.17-sched-speed-and-longtasks 2026-11-29
      ① 删除任务改为乐观删除：本地立即移除+即时重绘，云端墓碑/重排后台异步，按钮不再长时间转圈；
      ② 左下角时间改为当前时间每秒刷新（原首次加载时间永久冻结）；
@@ -716,7 +720,7 @@ v21.51-mobile-split  2026-10-10
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.17">
+    <meta name="app-version" content="22.18">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -3039,6 +3043,8 @@ async function mergeCloudStateBeforeUpload() {
                     global: { fetch: _noCacheFetch }
                 });
                 setSync('CONFIGURED', '');
+                // 【v22.18】Supabase 就绪后再拉一次长期任务完成度（脚本末尾那次只能读本地缓存）
+                try { fetchLongProgress(); } catch (e) { console.warn('长期完成度拉取失败', e); }
                 return true;
             } catch (e) {
                 console.error('Supabase 初始化失败', e);
@@ -8586,6 +8592,120 @@ function renderSettlement(mc) {
               })
               .catch(function(e) { console.error('[v22.16] 收件箱墓碑读取失败:', e); if (cb) cb(loadInboxTombstones()); });
         }
+
+        // ===== 【v22.18】长期任务每日完成度：notes(id='longtask_progress') 两端共享，读写均为读-改-写 =====
+        const LONG_PROGRESS_CLOUD_ID = 'longtask_progress';
+        function loadLongProgress() {
+            try { return JSON.parse(localStorage.getItem('wb_long_progress_v1') || '{}') || {}; }
+            catch (e) { return {}; }
+        }
+        function saveLongProgress(patch) {
+            const cur = loadLongProgress();
+            Object.keys(patch || {}).forEach(function(tid) {
+                cur[tid] = Object.assign(cur[tid] || {}, patch[tid] || {});
+            });
+            localStorage.setItem('wb_long_progress_v1', JSON.stringify(cur));
+            if (!supabaseClient || !getSupabaseConfig()) return Promise.resolve(true);
+            return supabaseClient.from('notes').upsert({
+                id: LONG_PROGRESS_CLOUD_ID, content: JSON.stringify(cur),
+                updated_at: new Date().toISOString()
+            }, { onConflict: 'id' }).then(function(res) {
+                if (res.error) console.error('[v22.18] 长期完成度上云失败:', res.error);
+                return !res.error;
+            }).catch(function(e) { console.error('[v22.18] 长期完成度异常:', e); return false; });
+        }
+        function fetchLongProgress(cb) {
+            if (!supabaseClient || !getSupabaseConfig()) { if (cb) cb(loadLongProgress()); return; }
+            supabaseClient.from('notes').select('content').eq('id', LONG_PROGRESS_CLOUD_ID)
+              .then(function(res) {
+                  const cur = loadLongProgress();
+                  if (!res.error && res.data && res.data.length) {
+                      try {
+                          const p = JSON.parse(res.data[0].content || '{}');
+                          Object.keys(p || {}).forEach(function(tid) {
+                              cur[tid] = Object.assign(cur[tid] || {}, p[tid] || {});
+                          });
+                      } catch (e) { console.error('[v22.18] 长期完成度解析失败:', e); }
+                  }
+                  localStorage.setItem('wb_long_progress_v1', JSON.stringify(cur));
+                  if (cb) cb(cur);
+              })
+              .catch(function(e) { console.error('[v22.18] 长期完成度读取失败:', e); if (cb) cb(loadLongProgress()); });
+        }
+        function longProgressOf(tid, ds) {
+            const r = loadLongProgress()[String(tid)];
+            return (r && r[ds]) || null;
+        }
+        // 收工复盘：列出今天自动排入的长期任务，逐条填「今日完成分钟 / 累计进度」
+        function openLongProgressDialog() {
+            const ds = fmtLocal(new Date());
+            const cfg = _wbSlotsCfg || {};
+            const bySlot = (_wbSlotsPlanMap || {})[ds] || {};
+            // 同一任务上午/下午都会被自动排入；完成度按「任务×每天」只记一次，合并两段分钟
+            const merged = {};
+            ['am', 'pm'].forEach(function(sl) {
+                _slotsLongAlloc(ds, sl, cfg, bySlot[sl] || []).forEach(function(a) {
+                    const t = a.t || {};
+                    const tid = String(t.id || t.title || '');
+                    if (!tid) return;
+                    if (!merged[tid]) merged[tid] = { task: t, am: 0, pm: 0 };
+                    merged[tid][sl] = a.min;
+                });
+            });
+            const items = Object.keys(merged).map(function(tid) {
+                const x = merged[tid];
+                return {
+                    task: x.task, min: x.am + x.pm,
+                    slotText: '上午 ' + x.am + '分 / 下午 ' + x.pm + '分',
+                    rec: longProgressOf(tid, ds),
+                };
+            });
+            if (!items.length) { showAlert('今天没有自动排入的长期任务（或已全部完成）。'); return; }
+            const rows = items.map(function(it, i) {
+                const r = it.rec || {};
+                return '<div style="padding:9px 0;border-bottom:1px solid rgba(148,163,184,.18)">'
+                    + '<div style="font-size:13px;font-weight:600;margin-bottom:6px;">' + esc(it.task.title || '（无标题）')
+                    + '<span style="font-weight:400;color:#94a3b8;font-size:11px;margin-left:8px;">'
+                    + esc(it.slotText) + '</span></div>'
+                    + '<div style="display:flex;gap:16px;flex-wrap:wrap;font-size:12px;color:var(--text-secondary);">'
+                    + '<label>今日完成 <input type="number" min="0" max="' + it.min + '" id="lpMin' + i
+                    + '" value="' + (r.min || 0) + '" style="width:72px;"> 分</label>'
+                    + '<label>累计进度 <input type="number" min="0" max="100" id="lpPct' + i
+                    + '" value="' + (r.pct || 0) + '" style="width:64px;"> %</label>'
+                    + '</div></div>';
+            }).join('');
+            const html = '<div class="modal" style="max-width:560px;">'
+                + '<button class="close-btn" onclick="closeModal()">✕</button>'
+                + '<h3 style="font-size:16px;margin-bottom:8px;">📝 长期任务 · 今日完成度（' + esc(ds) + '）</h3>'
+                + '<p style="font-size:12px;color:#6c7a94;margin-bottom:8px;">每天下班前逐条填今日完成分钟与累计进度；'
+                + '记录写入工作日志，不占用时段安排，任务未完成时每个工作日仍会自动排入。</p>'
+                + '<div style="max-height:46vh;overflow-y:auto;">' + rows + '</div>'
+                + '<div style="margin-top:12px;display:flex;gap:8px;justify-content:flex-end;">'
+                + '<button class="btn btn-ghost" onclick="closeModal()">取消</button>'
+                + '<button class="btn btn-primary" id="lpSaveBtn">保存完成度</button></div></div>';
+            const overlay = createModal(html);
+            overlay.querySelector('#lpSaveBtn').addEventListener('click', function() {
+                const patch = {}, lines = [];
+                items.forEach(function(it, i) {
+                    const mn = Math.max(0, parseInt(document.getElementById('lpMin' + i).value, 10) || 0);
+                    const pc = Math.max(0, Math.min(100, parseInt(document.getElementById('lpPct' + i).value, 10) || 0));
+                    if (!mn && !pc) return;
+                    const tid = String(it.task.id || it.task.title || '');
+                    if (!tid) return;
+                    patch[tid] = patch[tid] || {};
+                    patch[tid][ds] = { min: mn, pct: pc, at: new Date().toISOString() };
+                    lines.push((it.task.title || '') + ' ' + mn + '分/' + pc + '%');
+                });
+                if (!lines.length) { showToast('请至少填写一项完成度'); return; }
+                saveLongProgress(patch);
+                commitWorkLog(null, '长期任务完成度（' + ds + '）：' + lines.join('；'), ds, 'review');
+                closeModal();
+                showToast('✅ 完成度已保存并留痕');
+                if (typeof _slotsRender === 'function') _slotsRender(true);
+            });
+        }
+        // 启动时拉取云端完成度，合并进本地（失败用本地缓存，不阻塞页面）
+        try { fetchLongProgress(); } catch (e) { console.warn('长期完成度拉取失败', e); }
         function addInboxItem() {
             const inp = document.getElementById('inboxInput');
             if (!inp || !inp.value.trim()) return;
@@ -9487,7 +9607,9 @@ function renderSettlement(mc) {
                 if (cb) cb();
             });
         }
-        // 【v22.17】当天生效的长期任务（任务分配里带 startDate/endDate 的未完成任务）
+        // 【v22.18】当天生效的长期任务（任务分配里带 startDate 的未完成任务）
+        // ★ 不再受 endDate 限制：endDate 只是原计划完成日，长期任务应从 startDate 起
+        //   每个工作日持续自动排入，直到任务真正完成（completed=true）。
         // 排除已在时段安排里出现过的 task_id，避免与手动插单重复。
         function _slotsPlainTasks(ds) {
             try {
@@ -9504,10 +9626,9 @@ function renderSettlement(mc) {
                 all.forEach(function(t) {
                     if (t.completed) return;
                     const sd = t.startDate || t.planDate || t.dueDate || '';
-                    const ed = t.endDate || t.dueDate || sd;
                     if (!sd) return;
                     if (sd.slice(0, 10) > ds) return;
-                    if ((ed || sd).slice(0, 10) < ds) return;
+                    // v22.18：删除 endDate 上限（原逻辑到 endDate 就停止 → 只排一天）
                     if (t.id && inPlan[String(t.id)]) return;
                     out.push(t);
                 });
@@ -9645,10 +9766,13 @@ function renderSettlement(mc) {
                     if (alloc.length) {
                         html += '<div class="slot-subhead">长期任务 · 自动填充</div>';
                         alloc.forEach(function(a) {
+                            // 【v22.18】显示当天已记录的完成分钟（收工复盘逐条填）
+                            const pr = longProgressOf(a.t.id, ds);
+                            const prTxt = (pr && pr.min) ? (' · 已记' + pr.min + '分') : '';
                             html += '<div class="slot-task st-plain" title="' + esc(a.t.title || '') + '（长期任务自动排入剩余时段）">'
                                 + '<span class="st-dot"></span>'
                                 + '<span class="st-title">' + esc(a.t.title || '（无标题）') + '</span>'
-                                + '<span class="st-meta">自动 ' + a.min + '分</span></div>';
+                                + '<span class="st-meta">自动 ' + a.min + '分' + prTxt + '</span></div>';
                         });
                     }
                     html += '</div>';
@@ -9674,7 +9798,7 @@ function renderSettlement(mc) {
                 stats.innerHTML = '<span>📋 本周排程 ' + total + ' 项</span>'
                     + '<span>✅ 已完成 ' + done + '</span>'
                     + '<span>⏳ 待办 ' + (total - done) + '</span>'
-                    + '<span style="margin-left:auto;">💡 上午/下午按积分自动分配，插单自动顺延</span>';
+                    + '<span style="margin-left:auto;">📝 <button class="btn btn-xs" onclick="openLongProgressDialog()">长期任务完成度</button> · 💡 插单自动顺延</span>';
             }
         }
         function _slotsNavigate(delta) {
