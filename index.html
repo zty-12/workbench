@@ -1,4 +1,19 @@
 <!DOCTYPE html>
+<!-- v22.21-planfix 2026-12-01
+     ★ 修复「收件箱转入后仍在待转入 / 同一任务重复出现在两栏 / 周报本周完成为空」。
+     ① 墓碑只增不减：saveInboxTombstones 原为整份覆盖（new Set(ids)），而删除与转入
+        两处调用都只传单个 id → 每写一次就抹掉历史墓碑，已转入项失去保护、下次拉云端
+        复活。改为「先读本地存量再合并」，云端同样读-改-写，最多留 500 条。
+     ② 桌面任务栏按来源过滤：桌面从收件箱转入时 task_id 也为 null（收件箱项无 task
+        关联），原 loadDeskTasks 仅按 task_id is null 捞取 → 同一条既在「待转入任务」
+        又在「桌面看板新增的任务」。现排除 source=inbox 与已墓碑 id。
+     ③ 周报完成口径改为双来源并集：tasks.completed 之外，并入本周 task_plans
+        status='done' 的行（在看板勾完成只写 task_plans）。原实现只认前者 → 「本周完成」
+        恒为空，同一任务又落进「未完成与原因」。已计入完成的任务不再出现在未完成栏。
+     ④ 新增 ensureWeekPlans()：_allPlansForWeek 此前只有读取、从未赋值，
+        「本周完成/未完成原因/下周三件事」里来自看板的部分因此恒为空。现首次渲染补拉
+        一次本周计划；用一次性标记兜住空数据场景，避免渲染↔回调解形成死循环。
+     ------------------------------------------------------------ -->
 <!-- v22.20-perf-and-correctness 2026-11-29
      ① 报告编辑器不再覆盖手工编辑：手工字段打标记，自动字段只在未手工编辑时生成；
         切换周报/月报页签不把自动展示值写回内容。
@@ -8661,17 +8676,34 @@ function renderSettlement(mc) {
             try { return JSON.parse(localStorage.getItem('wb_inbox_tomb_v1') || '[]') || []; }
             catch (e) { return []; }
         }
+        // 【v22.21】墓碑必须「只增不减」：原实现 new Set(ids) 是整份覆盖，而两处调用
+        // 都只传单个 id（删除/转入）→ 每写一次就把历史墓碑全部抹掉，已转入项失去保护，
+        // 下次拉云端又复活（表现为"转入后仍显示在待转入"）。与桌面端 save_inbox_tombstones
+        // 的合并语义对齐：先读本地存量再合并，最多留 500 条。
         function saveInboxTombstones(ids) {
-            const merged = Array.from(new Set((ids || []).filter(Boolean).map(String))).slice(-500);
+            const prev = loadInboxTombstones().map(String);
+            const add = (ids || []).filter(Boolean).map(String);
+            const merged = Array.from(new Set(prev.concat(add))).slice(-500);
             localStorage.setItem('wb_inbox_tomb_v1', JSON.stringify(merged));
             if (!supabaseClient || !getSupabaseConfig()) return Promise.resolve(true);
-            return supabaseClient.from('notes').upsert({
-                id: INBOX_TOMB_CLOUD_ID, content: JSON.stringify(merged),
-                updated_at: new Date().toISOString()
-            }, { onConflict: 'id' }).then(function(res) {
-                if (res.error) console.error('[v22.16] 收件箱墓碑上云失败:', res.error);
-                return !res.error;
-            }).catch(function(e) { console.error('[v22.16] 收件箱墓碑异常:', e); return false; });
+            // 云端也做读-改-写，防止多端并发时互相覆盖
+            return supabaseClient.from('notes').select('content').eq('id', INBOX_TOMB_CLOUD_ID)
+              .limit(1).then(function(res) {
+                  let cloud = [];
+                  try {
+                      const c = res.data && res.data[0] && res.data[0].content;
+                      if (c) { const p = typeof c === 'string' ? JSON.parse(c) : c; if (Array.isArray(p)) cloud = p.map(String); }
+                  } catch (e) { cloud = []; }
+                  const all = Array.from(new Set(cloud.concat(merged))).slice(-500);
+                  localStorage.setItem('wb_inbox_tomb_v1', JSON.stringify(all));
+                  return supabaseClient.from('notes').upsert({
+                      id: INBOX_TOMB_CLOUD_ID, content: JSON.stringify(all),
+                      updated_at: new Date().toISOString()
+                  }, { onConflict: 'id' }).then(function(up) {
+                      if (up.error) console.error('[v22.21] 收件箱墓碑上云失败:', up.error);
+                      return !up.error;
+                  });
+              }).catch(function(e) { console.error('[v22.21] 收件箱墓碑异常:', e); return false; });
         }
         // 从云端读取墓碑 → 与本地合并（只增不减），并过滤掉已转入/已删项
         function filterTombstoned(arr) {
@@ -9083,8 +9115,20 @@ function renderSettlement(mc) {
               .order('plan_date', { ascending: true }).limit(300)
               .then(function(res) {
                 if (!res.error && res.data) {
+                    // 【v22.21】「桌面看板新增的任务」只收桌面「新建任务」产生的行。
+                    //   桌面从收件箱转入时 task_id 也是 null（收件箱项无 task 关联），
+                    //   原实现只按 task_id is null 捞 → 同一条既在「待转入任务」又在
+                    //   「桌面看板新增的任务」（截图里「备案」「能评报告数据核对」重复）。
+                    //   转入来源（source=inbox / 已有墓碑 id）一律不收。
+                    const _tomb = new Set(loadInboxTombstones().map(String));
+                    const _onlyDesk = (res.data || []).filter(function(p) {
+                        const src = String(p.source || '');
+                        if (src === 'inbox') return false;
+                        if (_tomb.has(String(p.id))) return false;
+                        return true;
+                    });
                     // 【v22.12】先折叠旧劈分片段，收件箱一条任务只显示一行
-                    const collapsed = _slotsCollapseSplits(res.data, _wbSlotsCfg || WB_DEFAULT_PLAN_CFG);
+                    const collapsed = _slotsCollapseSplits(_onlyDesk, _wbSlotsCfg || WB_DEFAULT_PLAN_CFG);
                     _wbDeskTasks = collapsed.map(function(p) {
                         return Object.assign({}, p, {
                             plan_date: (p.plan_date || '').slice(0, 10),
@@ -10703,6 +10747,18 @@ function renderWeeklyDraftBody() {
     const host = document.getElementById('weeklyDraftBody');
     if (!host) return;
     const ct = weeklyDraftContents();
+    // 【v22.21】首次进入时补拉一次本周计划：五段式的「完成/未完成」依赖 task_plans。
+    //   用一次性标记 _weekPlansTried 兜住：若云端为空/未配置，回调后缓存仍为空，
+    //   不能再次进入本分支，否则 renderWeeklyDraftBody ↔ ensureWeekPlans 形成死循环。
+    //   另外用户正在 contenteditable 里打字时不重绘（会丢焦点与未落盘内容）。
+    if (!window._weekPlansTried) {
+        window._weekPlansTried = true;
+        ensureWeekPlans(function() {
+            const act = document.activeElement;
+            if (act && act.classList && act.classList.contains('wk-content')) return;
+            renderWeeklyDraftBody();
+        });
+    }
     host.innerHTML = weeklyDraftFields().map(function(f) {
         return '<div class="wk-title">【' + esc(f) + '】</div>'
             + '<div class="wk-content" contenteditable="true" data-field="' + escAttr(f) + '"'
@@ -11352,10 +11408,44 @@ function fivePartWeeklyData() {
     const now = new Date();
     const wsDate = new Date(now); wsDate.setDate(now.getDate() - ((now.getDay() + 6) % 7));
     const ws = fmtLocal(wsDate);
+    const weDate = new Date(wsDate); weDate.setDate(wsDate.getDate() + 6);
+    const we = fmtLocal(weDate);
     const all = appData.tasks || [];
-    const doneTasks = all.filter(function(t) { return t.completed && t.completedDate && t.completedDate >= ws; });
-    const pending = all.filter(function(t) { return !t.completed; });
-    const carriedPlans = (window._allPlansForWeek || []).filter(function(p) { return p.status === 'carried'; });
+    // 【v22.21】完成口径改为「双来源并集」：
+    //   ① tasks.completed && completedDate（工作台里勾的）
+    //   ② task_plans 本周 status='done' 的行（在看板上勾的）
+    //   原实现只认 ①，而看板勾完成只写 task_plans → 「本周完成」永远为空，
+    //   同时这些任务 !completed 成立，又落进「未完成与原因」，两栏自相矛盾。
+    const doneTasks = [];
+    const seenKey = {};
+    const pushDone = function(title, key) {
+        const t = String(title || '').trim();
+        if (!t) return;
+        const k = String(key || ('t:' + t));
+        if (seenKey[k]) return;
+        seenKey[k] = 1;
+        doneTasks.push({ title: t });
+    };
+    all.filter(function(t) { return t.completed; }).forEach(function(t) {
+        // 无 completedDate 时不再直接丢弃（旧数据/缺列降级都会没有该字段），
+        // 退化为「本周内确有完成动作」即计入，避免整栏空白。
+        if (t.completedDate && String(t.completedDate) < ws) return;
+        pushDone(t.title, t.id ? ('id:' + t.id) : ('t:' + t.title));
+    });
+    const weekPlans = (window._allPlansForWeek || []);
+    weekPlans.filter(function(p) { return String(p.status || '') === 'done'; })
+      .forEach(function(p) {
+          const d = String(p.plan_date || '').slice(0, 10);
+          if (d && (d < ws || d > we)) return;
+          pushDone(p.title, p.task_id ? ('id:' + p.task_id) : ('p:' + (p.title || '')));
+      });
+    // 未完成：排除已计入完成项的，避免同一任务同时出现在两栏
+    const doneKeys = {};
+    weekPlans.forEach(function(p) {
+        if (String(p.status || '') === 'done' && p.title) doneKeys[String(p.title).trim()] = 1;
+    });
+    const pending = all.filter(function(t) { return !t.completed && !doneKeys[String(t.title || '').trim()]; });
+    const carriedPlans = weekPlans.filter(function(p) { return p.status === 'carried'; });
     const blockers = [];
     (appData.projects || []).forEach(function(p) {
         (p.nodes || []).forEach(function(n) {
@@ -11363,6 +11453,22 @@ function fivePartWeeklyData() {
         });
     });
     return { doneTasks: doneTasks, pending: pending, carriedPlans: carriedPlans, blockers: blockers };
+}
+// 【v22.21】本周计划缓存：原 _allPlansForWeek 只有读取、从未被赋值，
+//   「本周完成/未完成原因/下周三件事」里来自看板的部分因此恒为空。
+function ensureWeekPlans(cb) {
+    if (window._allPlansForWeek && window._allPlansForWeek.length) { if (cb) cb(window._allPlansForWeek); return; }
+    if (!supabaseClient || !getSupabaseConfig()) { window._allPlansForWeek = []; if (cb) cb([]); return; }
+    const now = new Date();
+    const wsDate = new Date(now); wsDate.setDate(now.getDate() - ((now.getDay() + 6) % 7));
+    const weDate = new Date(wsDate); weDate.setDate(wsDate.getDate() + 6);
+    const ws = fmtLocal(wsDate), we = fmtLocal(weDate);
+    supabaseClient.from('task_plans').select('*')
+      .gte('plan_date', ws).lte('plan_date', we).limit(1000)
+      .then(function(res) {
+          window._allPlansForWeek = (!res.error && res.data) ? res.data : [];
+          if (cb) cb(window._allPlansForWeek);
+      }).catch(function(e) { console.error('[v22.21] 本周计划拉取失败:', e); window._allPlansForWeek = []; if (cb) cb([]); });
 }
 function generateReportContent(type, fieldName) {
     const now = new Date();
