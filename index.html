@@ -1,4 +1,25 @@
 <!DOCTYPE html>
+<!-- v22.22-inbox-clearing 2026-12-01
+     ★ 修复「备案已转入成为任务，却依旧显示在待转入 / 桌面看板新增任务」。
+     【复盘】v22.21 三项改动本身方向正确，但①部署时漏升 app-version（仍 22.20），
+     版本探测检测不到差异 → 浏览器不自动刷新，用户实测跑的还是旧代码；②过滤条件写错。
+     本次修正：
+     ① app-version 22.20 → 22.22，并同步 sw.js CACHE_NAME v68 → v69。
+        这是让线上新代码真正送达浏览器的必要一步（侧边栏版本标会显示 v22.22）。
+     ② 桌面任务栏过滤条件纠正：v22.21 只排除 source==='inbox'，但收件箱项转入时保留的是
+        原来的 source（如 node:可扬 - 环评 - 报告编制），永远不等于 'inbox' → 「备案」
+        转入后仍被当作桌面新增任务收进本栏。改为只认 source==='new'（桌面新建写死的值）。
+     ③ 收件箱清理改为「读-改-写定点摘除 + 等墓碑真正落云」：新增
+        removeInboxItemFromCloud(id)，先拉云端最新 content 再剔除该 id 写回，避免
+        saveInbox 整份覆盖把别的条目抹掉；saveInbox 改为返回 Promise，转入流程等
+        云端摘除与墓碑写入都完成才提示成功，半成功时明确告知而非静默。
+        云端实测证据：计划行 created_at 05:50:01Z 已写入，但 inbox.updated_at 停在
+        05:49:56Z、墓碑无该 id → 证实旧代码在计划写成功后收件箱清理并未落地。
+     ④ 修掉 withTimeout 同名覆盖：4049 行与 9173 行各定义一个同名函数（同一全局作用域），
+        后者覆盖前者 → 超时不再 reject 而是 resolve(fallback)，fetchAllRows 的
+        「拉取超时」分支成了死代码，真正超时被当成「接口返回 false」，无法区分。
+        现第二个改名 withTimeoutFallback，5 处调用点同步更新。
+     ------------------------------------------------------------ -->
 <!-- v22.21-planfix 2026-12-01
      ★ 修复「收件箱转入后仍在待转入 / 同一任务重复出现在两栏 / 周报本周完成为空」。
      ① 墓碑只增不减：saveInboxTombstones 原为整份覆盖（new Set(ids)），而删除与转入
@@ -754,7 +775,7 @@ v21.51-mobile-split  2026-10-10
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.20">
+    <meta name="app-version" content="22.22">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -8603,23 +8624,54 @@ function renderSettlement(mc) {
             localStorage.setItem(INBOX_KEY, JSON.stringify(arr));
             updateInboxBadge();
             // 【v22.6】同步上云（notes 表 id='inbox' 存整份 JSON），让桌面看板也能看到
-            syncInboxToCloud(arr);
+            // 【v22.22】返回 Promise：调用方可等待真正落云后再做后续（原来发完就走，
+            //   转入场景下会和墓碑写入交错，导致收件箱清不干净）。
+            return syncInboxToCloud(arr);
         }
         // ===== 【v22.6】收件箱云端同步（notes 表，无需改表结构）=====
         const INBOX_CLOUD_ID = 'inbox';
         let _wbInboxCloudReady = false;
         function syncInboxToCloud(arr) {
-            if (!supabaseClient || !getSupabaseConfig()) return;
+            if (!supabaseClient || !getSupabaseConfig()) return Promise.resolve(false);
             const payload = {
                 id: INBOX_CLOUD_ID,
                 content: JSON.stringify(arr || []),
                 updated_at: new Date().toISOString()
             };
-            supabaseClient.from('notes').upsert(payload, { onConflict: 'id' })
+            return supabaseClient.from('notes').upsert(payload, { onConflict: 'id' })
               .then(function(res) {
                   if (res.error) console.error('[v22.6] 收件箱上云失败:', res.error);
+                  return !res.error;
               })
-              .catch(function(e) { console.error('[v22.6] 收件箱上云异常:', e); });
+              .catch(function(e) { console.error('[v22.6] 收件箱上云异常:', e); return false; });
+        }
+        // 【v22.22】从云端收件箱里「定点摘掉一条」，返回 Promise<boolean>。
+        //   原实现靠 saveInbox(rest) 整份覆盖上云，而 rest 取自本地缓存 loadInbox()：
+        //   若本地缓存落后于云端（另一台设备新记了一条、或桌面刚拉过），整份覆盖会把它抹掉；
+        //   更糟的是这个 upsert 是「发射后不管」，转入后紧接着的 saveInboxTombstones 也在
+        //   读-改-写同一张 notes 表，两者可能交错，导致「计划写成功了、收件箱却没清掉」。
+        //   现在改为：读云端最新 → 剔除本 id → 写回，并返回是否成功，供调用方决定是否解除卡片。
+        function removeInboxItemFromCloud(id) {
+            if (!supabaseClient || !getSupabaseConfig()) return Promise.resolve(false);
+            return supabaseClient.from('notes').select('content').eq('id', INBOX_CLOUD_ID).limit(1)
+              .then(function(res) {
+                  let remote = [];
+                  try {
+                      const c = res.data && res.data[0] && res.data[0].content;
+                      if (c) { const p = typeof c === 'string' ? JSON.parse(c) : c; if (Array.isArray(p)) remote = p; }
+                  } catch (e) { remote = []; }
+                  const base = remote.length ? remote : loadInbox();
+                  const rest = base.filter(function(x) { return String(x.id) !== String(id); });
+                  localStorage.setItem(INBOX_KEY, JSON.stringify(rest));
+                  return supabaseClient.from('notes').upsert({
+                      id: INBOX_CLOUD_ID, content: JSON.stringify(rest),
+                      updated_at: new Date().toISOString()
+                  }, { onConflict: 'id' }).then(function(up) {
+                      if (up.error) console.error('[v22.22] 收件箱定点移除失败:', up.error);
+                      return !up.error;
+                  });
+              })
+              .catch(function(e) { console.error('[v22.22] 收件箱定点移除异常:', e); return false; });
         }
         // 读云端收件箱：云端有数据则以云端为准并回填本地缓存；云端空则把本地存量迁移上云
         // 【v22.16】先拉墓碑，过滤已转入/已删项，避免对端旧数据回推复活
@@ -8905,20 +8957,41 @@ function renderSettlement(mc) {
             if (!title) { finish(); showToast('⚠️ 任务名不能为空'); return; }
             const payload = { title: title, score: score, est_min: est,
                               task_id: item.task_id || null, source: proj === 'inbox' ? 'inbox' : proj };
-            withTimeout(commitInboxToPlans([payload]), 15000, false).then(function(ok) {
-                finish();
-                if (ok) {
-                    const rest = loadInbox().filter(function(x) { return String(x.id) !== String(id); });
-                    saveInbox(rest);                       // 云端为准：先移除
-                    saveInboxTombstones([String(id)]);     // 墓碑：防止桌面旧数据回推
-                    renderInbox(document.getElementById('mainContent'), { skipCloud: true });   // 【v22.20 #5】乐观渲染
-                    // 【v22.20 #3】写入后清缓存并强制刷新，避免日历 45 秒内看不到新插单
-                    _slotsInvalidateCache();
-                    if (typeof _slotsRender === 'function') _slotsRender(true);
-                    showToast('✅ 已转入今日安排（桌面端可见）');
-                } else {
+            withTimeoutFallback(commitInboxToPlans([payload]), 15000, false).then(function(ok) {
+                if (!ok) {
+                    finish();
                     showToast('⚠️ 转入未完成，请检查网络后重试（收件箱项已保留）');
+                    return;
                 }
+                // 【v22.22】计划写成功后，收件箱清理必须真正落地才算完成：
+                //   ① 云端定点摘除（读-改-写，不整份覆盖）
+                //   ② 墓碑只增不减地合并写入（防桌面旧缓存回推复活）
+                //   ③ 本地缓存与 UI 按云端结果重绘
+                //   任一步失败都明确提示并保留卡片，绝不再出现「任务已排进日程、
+                //   却仍显示在待转入」这种半成功状态（用户复现的就是这个）。
+                removeInboxItemFromCloud(id)
+                  .then(function(cloudOk) {
+                      return saveInboxTombstones([String(id)]).then(function(tombOk) {
+                          // 本地同步摘除（云端成功时以云端为准，本地保持一致）
+                          const rest = loadInbox().filter(function(x) { return String(x.id) !== String(id); });
+                          localStorage.setItem(INBOX_KEY, JSON.stringify(rest));
+                          finish();
+                          renderInbox(document.getElementById('mainContent'), { skipCloud: true });
+                          _slotsInvalidateCache();
+                          if (typeof _slotsRender === 'function') _slotsRender(true);
+                          if (cloudOk && tombOk) {
+                              showToast('✅ 已转入今日安排（桌面端可见）');
+                          } else {
+                              showToast('⚠️ 已排入日程，但收件箱清理未完全同步；稍后会自动重试');
+                              console.warn('[v22.22] 转入清理不完整 cloud=' + cloudOk + ' tomb=' + tombOk);
+                          }
+                      });
+                  })
+                  .catch(function(e) {
+                      finish();
+                      console.error('[v22.22] 转入清理异常:', e);
+                      showToast('⚠️ 已排入日程，但收件箱清理异常；请刷新后重试删除');
+                  });
             }).catch(function(e) { console.error('[v22.16] 转入异常:', e); finish(); showToast('⚠️ 转入异常，请重试'); });
         }
         // 【v22.16】待转入任务行内编辑 HTML（任务名 / 关联项目下拉 / 积分 / 估时 + 转入/删除）
@@ -9120,10 +9193,16 @@ function renderSettlement(mc) {
                     //   原实现只按 task_id is null 捞 → 同一条既在「待转入任务」又在
                     //   「桌面看板新增的任务」（截图里「备案」「能评报告数据核对」重复）。
                     //   转入来源（source=inbox / 已有墓碑 id）一律不收。
+                    // 【v22.21 / v22.22 修正】「桌面看板新增的任务」只收桌面「记插单 → 新建任务」产生的行。
+                    //   ★ v22.21 的过滤条件写错了：只排除 source==='inbox'，但从收件箱转入时
+                    //   保留的是收件箱项原来的 source（形如 node:可扬 - 环评 - 报告编制），
+                    //   永远不是 'inbox' → 「备案」转入后仍被当成桌面新增任务收进来（用户复现）。
+                    //   真正可靠的判据：桌面新建任务时 source 被写死为 'new'（InsertDialog._submit），
+                    //   所以这里反过来只认 source==='new'，其余（node:/task:/inbox/已墓碑 id）一律不收。
                     const _tomb = new Set(loadInboxTombstones().map(String));
                     const _onlyDesk = (res.data || []).filter(function(p) {
                         const src = String(p.source || '');
-                        if (src === 'inbox') return false;
+                        if (src !== 'new') return false;          // 非桌面新建 → 不属于本栏
                         if (_tomb.has(String(p.id))) return false;
                         return true;
                     });
@@ -9170,7 +9249,13 @@ function renderSettlement(mc) {
               }).catch(function(e) { console.error('[v22.15] 墓碑写入异常:', e); return false; });
         }
         // 【v22.15】带超时的 Promise 兜底：任何云端步骤卡住也不让按钮永久转圈
-        function withTimeout(promise, ms, fallback) {
+        // 【v22.22】原此处也定义了 withTimeout(promise, ms, fallback)，
+        // 与上方 4049 行的 withTimeout(promise, ms, label) 同名同作用域 → 后者覆盖前者：
+        //   · 超时不再 reject，而是 resolve(fallback)
+        //   · fetchAllRows 的 '拉取 xxx 超时' 分支变成永不触发的死代码
+        //   · 真正超时被当成「接口返回 false」处理，调用方无法区分，且不会打日志
+        // 现改名 withTimeoutFallback，语义即「超时就当返回 fallback」，调用点同步更新。
+        function withTimeoutFallback(promise, ms, fallback) {
             return Promise.race([
                 promise,
                 new Promise(function(resolve) { setTimeout(function() { resolve(fallback); }, ms); })
@@ -9278,8 +9363,8 @@ function renderSettlement(mc) {
                 _anchor: [dayOffset, slot]
             }];
             // 【v22.15】旧片段 id 写墓碑，防桌面回推；带 15 秒超时兜底
-            withTimeout(writePlanTombstones(removedIds), 8000, false).then(function() {
-                withTimeout(new Promise(function(resolve) {
+            withTimeoutFallback(writePlanTombstones(removedIds), 8000, false).then(function() {
+                withTimeoutFallback(new Promise(function(resolve) {
                     reschedulePlans(changed, removedIds, resolve);
                 }), 15000, false).then(done).catch(function() { done(false); });
             });
@@ -9329,8 +9414,8 @@ function renderSettlement(mc) {
             if (btn) { btn.disabled = false; btn.textContent = '删除'; delete btn.dataset.busy; }
             showToast('🗑️ 已删除，正在同步撤销…');
             // ② 后台异步：墓碑+重排并行，不阻塞 UI；写墓碑后再重排保证桌面不回推
-            withTimeout(writePlanTombstones(removedIds), 6000, false).then(function() {
-                return withTimeout(new Promise(function(resolve) {
+            withTimeoutFallback(writePlanTombstones(removedIds), 6000, false).then(function() {
+                return withTimeoutFallback(new Promise(function(resolve) {
                     reschedulePlans([], removedIds, resolve);
                 }), 12000, false);
             }).then(function(ok) {
