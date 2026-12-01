@@ -1,4 +1,15 @@
 <!DOCTYPE html>
+<!-- v22.25-safety 2026-12-01
+     ★ 全面体检后的 4 项网页端修复（配合桌面端 v22.20 的 3 项）。
+     ① 周报完成口径收紧：v22.21 为「避免整栏空白」放宽成「无 completedDate 就算完成」，
+        导致 10 条几个月前的历史完成全被塞进「本周完成」。现改为：有 completedDate 必须在
+        本周区间内；无 completedDate 时取其 planDate/dueDate，同样必须落在本周，否则不计。
+     ② 删除失败回滚：原实现无论云端成败都先把行从 UI 抹掉，同步失败时刷新又出现，
+        用户以为「删除无效」。现在墓碑与重排都失败时恢复列表并提示，失败不再伪装成功。
+     ③ 收件箱墓碑加时间戳与 TTL：原实现固定 slice(-500)，长期使用后新记录被截掉 →
+        已删项复活。现存 {id,at}，按 30 天淘汰，并兼容旧的纯字符串数组；
+        云端仍写纯 id 数组以兼容桌面端。
+     ------------------------------------------------------------ -->
 <!-- v22.24-id-collision 2026-12-01
      ★ 修复「上午的培训消失、新转入的任务也没了」——根因是 id 撞号导致整行被覆盖。
      【证据链】云端 plan_1 的 created_at 仍是 03:47:33（培训创建的原始时间戳），
@@ -813,7 +824,7 @@ v21.51-mobile-split  2026-10-10
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.24">
+    <meta name="app-version" content="22.25">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -8763,18 +8774,54 @@ function renderSettlement(mc) {
         // ===== 【v22.16】收件箱删除墓碑：转入/删除写入云端，防止被桌面端旧数据回推复活 =====
         const INBOX_TOMB_CLOUD_ID = 'inbox_del_tombstones';
         function loadInboxTombstones() {
-            try { return JSON.parse(localStorage.getItem('wb_inbox_tomb_v1') || '[]') || []; }
-            catch (e) { return []; }
+            try {
+                const raw = JSON.parse(localStorage.getItem('wb_inbox_tomb_v1') || '[]') || [];
+                // 【v22.25】兼容两种格式：旧版是纯 id 字符串数组；新版是 {id, at} 对象。
+                //   带 at 的按 30 天淘汰，避免墓碑无限膨胀（上限 500 条长期会被占满，
+                //   满了之后新删除的记录会被 slice 截掉，导致已删项复活）。
+                const now = Date.now();
+                const TTL = 30 * 24 * 3600 * 1000;
+                const out = [];
+                (raw || []).forEach(function(x) {
+                    if (x && typeof x === 'object') {
+                        if (!x.id) return;
+                        if (x.at && (now - Number(x.at)) > TTL) return;   // 过期淘汰
+                        out.push(String(x.id));
+                    } else if (x) {
+                        out.push(String(x));                              // 旧格式：无时间戳，保留
+                    }
+                });
+                return out;
+            } catch (e) { return []; }
+        }
+        // 【v22.25】写入时带时间戳，供上面的 TTL 淘汰使用
+        function _loadInboxTombRaw() {
+            try {
+                const raw = JSON.parse(localStorage.getItem('wb_inbox_tomb_v1') || '[]') || [];
+                return raw.map(function(x) {
+                    if (x && typeof x === 'object' && x.id) return { id: String(x.id), at: Number(x.at) || Date.now() };
+                    return x ? { id: String(x), at: Date.now() } : null;   // 旧格式补时间戳
+                }).filter(Boolean);
+            } catch (e) { return []; }
         }
         // 【v22.21】墓碑必须「只增不减」：原实现 new Set(ids) 是整份覆盖，而两处调用
         // 都只传单个 id（删除/转入）→ 每写一次就把历史墓碑全部抹掉，已转入项失去保护，
         // 下次拉云端又复活（表现为"转入后仍显示在待转入"）。与桌面端 save_inbox_tombstones
         // 的合并语义对齐：先读本地存量再合并，最多留 500 条。
         function saveInboxTombstones(ids) {
-            const prev = loadInboxTombstones().map(String);
-            const add = (ids || []).filter(Boolean).map(String);
-            const merged = Array.from(new Set(prev.concat(add))).slice(-500);
-            localStorage.setItem('wb_inbox_tomb_v1', JSON.stringify(merged));
+            // 【v22.25】改为 {id, at} 结构：带写入时间，配合 loadInboxTombstones 的
+            //   30 天淘汰。旧实现固定截断 500 条，长期使用后新记录会被 slice 掉，
+            //   已删项因此复活。云端仍存纯 id 数组（兼容桌面端读取）。
+            const prevRaw = _loadInboxTombRaw();
+            const now = Date.now();
+            const map = {};
+            prevRaw.forEach(function(x) { map[x.id] = x.at || now; });
+            (ids || []).filter(Boolean).map(String).forEach(function(id) { map[id] = now; });
+            const entries = Object.keys(map).map(function(id) { return { id: id, at: map[id] }; });
+            entries.sort(function(a, b) { return a.at - b.at; });
+            const capped = entries.slice(-500);
+            localStorage.setItem('wb_inbox_tomb_v1', JSON.stringify(capped));
+            const merged = capped.map(function(x) { return x.id; });
             if (!supabaseClient || !getSupabaseConfig()) return Promise.resolve(true);
             // 云端也做读-改-写，防止多端并发时互相覆盖
             return supabaseClient.from('notes').select('content').eq('id', INBOX_TOMB_CLOUD_ID)
@@ -8782,10 +8829,22 @@ function renderSettlement(mc) {
                   let cloud = [];
                   try {
                       const c = res.data && res.data[0] && res.data[0].content;
-                      if (c) { const p = typeof c === 'string' ? JSON.parse(c) : c; if (Array.isArray(p)) cloud = p.map(String); }
+                      if (c) {
+                          const p = typeof c === 'string' ? JSON.parse(c) : c;
+                          if (Array.isArray(p)) {
+                              cloud = p.map(function(x) { return (x && typeof x === 'object' && x.id) ? String(x.id) : String(x); });
+                          }
+                      }
                   } catch (e) { cloud = []; }
                   const all = Array.from(new Set(cloud.concat(merged))).slice(-500);
-                  localStorage.setItem('wb_inbox_tomb_v1', JSON.stringify(all));
+                  // 本地也同步成合并后的完整集合（保留时间戳）
+                  const keepRaw = _loadInboxTombRaw();
+                  const m2 = {};
+                  keepRaw.forEach(function(x) { m2[x.id] = x.at; });
+                  all.forEach(function(id) { if (!m2[id]) m2[id] = now; });
+                  const finalEntries = Object.keys(m2).map(function(id) { return { id: id, at: m2[id] }; })
+                      .sort(function(a, b) { return a.at - b.at; }).slice(-500);
+                  localStorage.setItem('wb_inbox_tomb_v1', JSON.stringify(finalEntries));
                   return supabaseClient.from('notes').upsert({
                       id: INBOX_TOMB_CLOUD_ID, content: JSON.stringify(all),
                       updated_at: new Date().toISOString()
@@ -9491,13 +9550,41 @@ function renderSettlement(mc) {
             if (btn) { btn.disabled = false; btn.textContent = '删除'; delete btn.dataset.busy; }
             showToast('🗑️ 已删除，正在同步撤销…');
             // ② 后台异步：墓碑+重排并行，不阻塞 UI；写墓碑后再重排保证桌面不回推
-            withTimeoutFallback(writePlanTombstones(removedIds), 6000, false).then(function() {
+            // 【v22.25】失败回滚：原实现无论云端成败都把行从 UI 抹掉——
+            //   同步失败时界面已"删了"但云端还在，刷新后又出现，用户会以为删除无效。
+            //   现在：云端未成功时把该行恢复回列表并明确提示，让状态与云端一致。
+            const _snapshot = _wbDeskTasks.slice();
+            withTimeoutFallback(writePlanTombstones(removedIds), 6000, false).then(function(tombOk) {
                 return withTimeoutFallback(new Promise(function(resolve) {
                     reschedulePlans([], removedIds, resolve);
-                }), 12000, false);
-            }).then(function(ok) {
-                console.log(ok ? '[v22.17] 删除后台同步完成' : '[v22.17] 删除同步未完成，墓碑已写防回推');
-            }).catch(function(e) { console.error('[v22.17] 删除后台异常:', e); });
+                }), 12000, false).then(function(planOk) {
+                    return { tombOk: tombOk !== false, planOk: planOk !== false };
+                });
+            }).then(function(r) {
+                if (r.tombOk || r.planOk) {
+                    console.log('[v22.17] 删除后台同步完成');
+                    return;
+                }
+                // 两项都失败 → 回滚 UI，避免"假删除"
+                _wbDeskTasks = _snapshot;
+                const host2 = document.getElementById('inboxDeskHost');
+                if (host2) {
+                    host2.innerHTML = _wbDeskTasks.length
+                        ? '<div class="ui22-inbox-list">' + _wbDeskTasks.map(_deskRowHtml).join('') + '</div>'
+                        : '<div class="empty-state">桌面看板还没有新增任务。</div>';
+                }
+                const c2 = document.getElementById('inboxDeskCount');
+                if (c2) c2.textContent = _wbDeskTasks.length + ' 条';
+                _slotsInvalidateCache();
+                if (typeof _slotsRender === 'function') _slotsRender(true);
+                showToast('⚠️ 删除未同步到云端，已恢复列表；请检查网络后重试');
+                console.warn('[v22.25] 删除同步失败，已回滚 UI');
+            }).catch(function(e) {
+                // 异常同样回滚
+                _wbDeskTasks = _snapshot;
+                showToast('⚠️ 删除异常，已恢复列表；请重试');
+                console.error('[v22.17] 删除后台异常:', e);
+            });
         }
 
         // 【v22.20 #5】收件箱云端读取节流：60 秒内复用上次结果，避免每次切页都打 2 次 notes 请求。
@@ -11647,9 +11734,18 @@ function fivePartWeeklyData() {
         doneTasks.push({ title: t });
     };
     all.filter(function(t) { return t.completed; }).forEach(function(t) {
-        // 无 completedDate 时不再直接丢弃（旧数据/缺列降级都会没有该字段），
-        // 退化为「本周内确有完成动作」即计入，避免整栏空白。
-        if (t.completedDate && String(t.completedDate) < ws) return;
+        // 【v22.25】无 completedDate 时的判定收紧：
+        //   原实现「无日期就当本周完成」→ 10 条几个月前的历史完成全被塞进本周完成。
+        //   现在改为：无 completedDate 时，只有取它自己的计划/截止日期落在本周区间内才计入；
+        //   连日期都没有的，一律不计（宁可少写，也不能把历史混进周报）。
+        if (t.completedDate) {
+            const cd = String(t.completedDate).slice(0, 10);
+            if (cd < ws || cd > we) return;      // 不在本周 → 不计
+        } else {
+            const alt = String(t.completedDate || t.planDate || t.plan_date ||
+                               t.dueDate || t.due_date || t.endDate || '').slice(0, 10);
+            if (!alt || alt < ws || alt > we) return;   // 无日期 或 不在本周 → 不计
+        }
         pushDone(t.title, t.id ? ('id:' + t.id) : ('t:' + t.title));
     });
     const weekPlans = (window._allPlansForWeek || []);
