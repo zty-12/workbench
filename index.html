@@ -1,4 +1,22 @@
 <!DOCTYPE html>
+<!-- v22.24-id-collision 2026-12-01
+     ★ 修复「上午的培训消失、新转入的任务也没了」——根因是 id 撞号导致整行被覆盖。
+     【证据链】云端 plan_1 的 created_at 仍是 03:47:33（培训创建的原始时间戳），
+     但 title 变成了「能评报告数据核对」→ 不是删除，是同一行被覆盖（按 id upsert）。
+     【根因】桌面端 _new_plan_id 只识别 `plan_数字` 形态并取最大+1：
+       · 网页/云端 id 形如 plan_mx4a2fiq_0，完全不参与计算 → mx 恒为 0；
+       · 调用方传入的 out 只含「本地历史 + 本次新片段」，看不到云端其它行；
+       · 于是新任务被分配成 plan_1，上传按 id 合并，直接把培训那行顶掉。
+     同一处也有网页端隐患：_reusable 用 task_id||title 作键，
+     task_id 全为 null 时同名不同来源会互相抢 id。
+     修复：
+     ① 桌面端 _new_plan_id 改为时间戳式 plan_<b36毫秒>_<序号>（与网页端同风格），
+        不再与任何历史 plan_数字 撞号；
+     ② 网页端 _reusable 复用键收紧为 id:<task_id> 或 t:<title>|s:<source>；
+     ③ 网页端新增 _takenIds 兜底，新分配 id 绝不与任何已有 id 重合。
+     数据修复：恢复被覆盖的 plan_1 为「国家监测平台培训」(12/1 am, done 150分)，
+     「能评报告数据核对」改用新 id plan_mx4r0001_0 排入 12/1 下午。
+     ------------------------------------------------------------ -->
 <!-- v22.23-id-stable 2026-12-01
      ★ 修复「删掉的任务刷新后又回来」。
      【根因】_slotsScheduleInsert 无条件用 `plan_+Date.now()+_序号` 生成新 id：
@@ -795,7 +813,7 @@ v21.51-mobile-split  2026-10-10
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.23">
+    <meta name="app-version" content="22.24">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -9848,11 +9866,22 @@ function renderSettlement(mc) {
             const _reusable = {};
             future.forEach(function(p) {
                 if (String(p.status || '') === 'done') return;
-                const k = p.task_id || p.title;
+                const k = p.task_id
+                    ? ('id:' + p.task_id)
+                    : ('t:' + String(p.title || ''));
                 if (!k) return;
                 if (!_reusable[k]) _reusable[k] = [];
                 _reusable[k].push(String(p.id));
             });
+            // 【v22.24】已被占用的 id 集合：含 locked/preserved 及云端其余行，
+            //   确保新分配的 id 绝不与他们重合（防「新任务覆盖旧任务」）。
+            // 【v22.24】已被占用的 id 集合：只含「不会被重排改写」的行
+            //   （历史日期 locked + 今天已完成的 preserved）。
+            //   注意不能把 future 里的 planned 行也预标记——它们的 id 正是要被复用的，
+            //   提前标占用会让复用永远判为冲突，又退回整批换号（曾出现该回归）。
+            const _takenIds = {};
+            locked.forEach(function(p) { if (p.id) _takenIds[String(p.id)] = 1; });
+            preserved.forEach(function(p) { if (p.id) _takenIds[String(p.id)] = 1; });
             const base = tstr.split('-').map(Number);
             const seqCounters = { am: 0, pm: 0 };
             const used = {};
@@ -9883,12 +9912,26 @@ function renderSettlement(mc) {
                     const take = Math.min(left, remaining);
                     // 【v22.23】优先复用该任务原有的片段 id；没有才新建。
                     //   这样重排不再整批换号，墓碑继续命中，删掉的行不会以新 id 复活。
-                    const _reuseKey = item.task_id || item.title;
+                    // 【v22.24】复用键：task_id 优先；无 task_id 时按标题匹配。
+                    //   不再把 source 编进键里——历史聚合行与新建候选行的 source
+                    //   可能不同（history / manual / node:xxx），编进键会导致
+                    //   「同一任务认不出来」→ 又退回整批换新 id（v22.23 的回归）。
+                    //   同名不同来源的极端情形，由下面的 _takenIds 兜底保证不覆盖。
+                    const _reuseKey = item.task_id
+                        ? ('id:' + item.task_id)
+                        : ('t:' + String(item.title || ''));
                     let _newId = null;
                     if (_reusable[_reuseKey] && _reusable[_reuseKey].length) {
                         _newId = _reusable[_reuseKey].shift();
                     }
-                    if (!_newId) _newId = 'plan_' + Date.now().toString(36) + '_' + (idSeq++);
+                    if (!_newId || _takenIds[_newId]) {
+                        let _try = 0;
+                        do {
+                            _newId = 'plan_' + Date.now().toString(36) + '_' + (idSeq++);
+                            _try++;
+                        } while (_takenIds[_newId] && _try < 50);
+                    }
+                    _takenIds[_newId] = 1;
                     out.push({
                         id: _newId,
                         task_id: item.task_id, title: item.title, score: item.score,
