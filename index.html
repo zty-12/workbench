@@ -1,4 +1,24 @@
 <!DOCTYPE html>
+<!-- v22.23-id-stable 2026-12-01
+     ★ 修复「删掉的任务刷新后又回来」。
+     【根因】_slotsScheduleInsert 无条件用 `plan_+Date.now()+_序号` 生成新 id：
+       · 只要发生一次重排（删一条、插一条、转入一条都会触发），当天所有未完成行
+         都会被换成全新 id，旧 id 变成 stale 被删除；
+       · 而墓碑(plan_del_tombstones)按 id 记录，记的是旧 id → 拦不住新 id；
+       · 同时该函数把 done 行整个丢掉（只把 planned/carried 收进 agg），
+         done 行不参与 out，只能靠调用方 stale 判定里 status!=='done' 侥幸保住。
+     用户实测：删掉「收集资料」「工艺整理」，云端 id 从 plan_mx4nv9yl_0/plan_mx4nvban_0
+     变成 plan_mx4onozm_0/plan_mx4onqj2_0（时间戳 20:38:28/20:38:30），墓碑里躺着旧 id，
+     于是刷新后同名任务"回来"了。
+     修复：
+     ① 新增 preserved：done 行原样并入 out，id/状态/时长完全不被重排改写；
+     ② 新增 _reusable id 池：按 task_id||title 复用该任务原有的片段 id，
+        不再整批换号，墓碑因此持续命中；
+     ③ 入队前过滤已墓碑 id（_tombNow），即使调用方漏滤也不会被排回来；
+     ④ reschedulePlans 的 stale 判定补充：已墓碑 id 一律 stale、done 永不算 stale；
+     ⑤ 新增本地镜像 _planTombCache / fetchPlanTombstones / loadPlanTombstones，
+        供重排同步读取墓碑（网页端原先只有写、没有读）。
+     ------------------------------------------------------------ -->
 <!-- v22.22-inbox-clearing 2026-12-01
      ★ 修复「备案已转入成为任务，却依旧显示在待转入 / 桌面看板新增任务」。
      【复盘】v22.21 三项改动本身方向正确，但①部署时漏升 app-version（仍 22.20），
@@ -775,7 +795,7 @@ v21.51-mobile-split  2026-10-10
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.22">
+    <meta name="app-version" content="22.23">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -9222,6 +9242,33 @@ function renderSettlement(mc) {
         // 网页删除/编辑任务时，把被删片段 id 写入云端 notes(id='plan_del_tombstones')。
         // 桌面看板上传前会读墓碑并剔除这些 id，杜绝"网页删了→桌面旧数据又推回来"。
         const PLAN_DEL_TOMB_ID = 'plan_del_tombstones';
+        // 【v22.23】本地镜像的计划墓碑：重排时要据此判定 stale，避免每次多打一次网络。
+        //   写入成功后同步更新，供 reschedulePlans 同步读取（那里在 Promise 链中，
+        //   不方便再 await 一次网络；读到空也不致命，只是少一层保险）。
+        let _planTombCache = [];
+        function loadPlanTombstones() {
+            return _planTombCache.slice();
+        }
+        function _setPlanTombCache(ids) {
+            _planTombCache = Array.from(new Set((ids || []).filter(Boolean).map(String))).slice(-500);
+        }
+        function fetchPlanTombstones(cb) {
+            if (!supabaseClient || !getSupabaseConfig()) { if (cb) cb(_planTombCache); return; }
+            supabaseClient.from('notes').select('content').eq('id', PLAN_DEL_TOMB_ID).limit(1)
+              .then(function(res) {
+                  let cur = [];
+                  try {
+                      const c = res.data && res.data[0] && res.data[0].content;
+                      if (c) {
+                          const p = typeof c === 'string' ? JSON.parse(c) : c;
+                          if (Array.isArray(p)) cur = p.map(String);
+                          else if (p && Array.isArray(p.ids)) cur = p.ids.map(String);
+                      }
+                  } catch (e) { cur = []; }
+                  _setPlanTombCache(cur);
+                  if (cb) cb(_planTombCache);
+              }).catch(function() { if (cb) cb(_planTombCache); });
+        }
         function writePlanTombstones(ids) {
             if (!supabaseClient || !getSupabaseConfig()) return Promise.resolve(false);
             const add = (ids || []).filter(Boolean).map(String);
@@ -9239,6 +9286,7 @@ function renderSettlement(mc) {
                 } catch (e) { cur = []; }
                 // 读-改-写：去重合并，最多保留 500 个 id，防无限膨胀
                 const merged = Array.from(new Set(cur.concat(add))).slice(-500);
+                _setPlanTombCache(merged);   // 【v22.23】同步本地镜像，供重排判定 stale
                 return supabaseClient.from('notes').upsert({
                     id: PLAN_DEL_TOMB_ID, content: JSON.stringify(merged),
                     updated_at: new Date().toISOString()
@@ -9265,6 +9313,9 @@ function renderSettlement(mc) {
         function reschedulePlans(changedItems, removedIds, cb) {
             if (!supabaseClient || !getSupabaseConfig()) { if (cb) cb(false); return; }
             const today = fmtLocal(new Date());
+            // 【v22.23】先把云端墓碑拉进本地镜像：stale 判定要靠它识别
+            //   "该删却没删干净"的遗留片段。失败不阻断重排，只是少一层保险。
+            fetchPlanTombstones();
             return supabaseClient.from('task_plans').select('*').gte('plan_date', today).limit(500)
               .then(function(res) {
                   const existing = (res.data || []).map(function(p) { return Object.assign({}, p); });
@@ -9276,8 +9327,16 @@ function renderSettlement(mc) {
                       const newRows = r.plans.filter(function(p) { return (p.plan_date || '') >= today; });
                       const newIds = {};
                       newRows.forEach(function(p) { newIds[p.id] = 1; });
+                      // 【v22.23】stale 判定补两条保险：
+                      //   ① 已墓碑的 id 一律视为 stale（哪怕它不在 removedIds 里，
+                      //      例如上一次删除遗留的旧片段），确保彻底清掉；
+                      //   ② done 行永不判 stale（已完成是既成事实，删了会丢复盘数据）。
+                      const _tombSet = new Set(loadPlanTombstones().map(String));
                       const staleIds = existing.filter(function(p) {
-                          return (p.plan_date || '') >= today && p.status !== 'done' && !newIds[p.id];
+                          if ((p.plan_date || '') < today) return false;
+                          if (String(p.status || '') === 'done') return false;
+                          if (_tombSet.has(String(p.id))) return true;
+                          return !newIds[p.id];
                       }).map(function(p) { return p.id; });
                       return _planCols(function(cols) {
                           const payload = newRows.map(function(p) {
@@ -9737,9 +9796,22 @@ function renderSettlement(mc) {
             const plans = (localPlans || []).map(function(p) { return Object.assign({}, p); });
             const locked = plans.filter(function(p) { return (p.plan_date || '') < tstr; });
             const future = plans.filter(function(p) { return (p.plan_date || '') >= tstr; });
+            // 【v22.23】已墓碑的 id 直接排除在后选池之外：即使调用方没先过滤，
+            //   也不会把它重新排进队列（避免"删了又被算回来"）。
+            const _tombNow = new Set(loadPlanTombstones().map(String));
+            // 【v22.23 关键修复】已完成(done)的行必须原样保留，不能参与重排。
+            //   原实现只把 planned/carried 收进 agg，done 行既不进 queue 也不进 out →
+            //   reschedulePlans 算 staleIds 时（status!=='done' 才算）虽不删它们，
+            //   但 out 里没有它们，upsert 之后它们仍在云端；而真正致命的是：
+            //   被「保留」的 done 行若恰好是 newly-created（source!=new），
+            //   删除别的任务触发重排后，剩余未完成行全被换新 id，墓碑记的却是旧 id，
+            //   于是「删掉的任务又以新 id 出现在云端」（用户实测：刷新后回来）。
+            //   现在把 done 行放进 preserved，最后原样并入 out，保证 id 永不变化。
+            const preserved = future.filter(function(p) { return String(p.status || '') === 'done'; });
             const agg = {};
             future.forEach(function(p) {
                 if (p.status !== 'planned' && p.status !== 'carried') return;
+                if (_tombNow.has(String(p.id))) return;   // 【v22.23】已删除的片段不再入队
                 const key = p.task_id || p.title;
                 if (!agg[key]) {
                     agg[key] = { title: p.title, score: p.score || 5, est_min: 0, task_id: p.task_id || null,
@@ -9768,7 +9840,19 @@ function renderSettlement(mc) {
             queue.sort(function(a, b) {
                 return ((a._isNew ? 0 : 1) - (b._isNew ? 0 : 1)) || (b.score - a.score) || (a.est_min - b.est_min);
             });
-            const out = locked.slice();
+            // 【v22.23】done 行原样先并入，保证其 id/状态/时长完全不被重排改写
+            const out = locked.slice().concat(preserved);
+            // 【v22.23】可复用 id 池：同一任务再次排入时优先沿用原 id。
+            //   原实现无条件 'plan_'+Date.now()+'_'+seq 生成新 id → 每次重排整批换号，
+            //   墓碑按旧 id 记，自然拦不住新号，表现为「删掉的任务刷新后又回来」。
+            const _reusable = {};
+            future.forEach(function(p) {
+                if (String(p.status || '') === 'done') return;
+                const k = p.task_id || p.title;
+                if (!k) return;
+                if (!_reusable[k]) _reusable[k] = [];
+                _reusable[k].push(String(p.id));
+            });
             const base = tstr.split('-').map(Number);
             const seqCounters = { am: 0, pm: 0 };
             const used = {};
@@ -9797,8 +9881,16 @@ function renderSettlement(mc) {
                         continue;
                     }
                     const take = Math.min(left, remaining);
+                    // 【v22.23】优先复用该任务原有的片段 id；没有才新建。
+                    //   这样重排不再整批换号，墓碑继续命中，删掉的行不会以新 id 复活。
+                    const _reuseKey = item.task_id || item.title;
+                    let _newId = null;
+                    if (_reusable[_reuseKey] && _reusable[_reuseKey].length) {
+                        _newId = _reusable[_reuseKey].shift();
+                    }
+                    if (!_newId) _newId = 'plan_' + Date.now().toString(36) + '_' + (idSeq++);
                     out.push({
-                        id: 'plan_' + Date.now().toString(36) + '_' + (idSeq++),
+                        id: _newId,
                         task_id: item.task_id, title: item.title, score: item.score,
                         est_min: item.est_min, recorded_min: 0, seg_min: take,
                         plan_date: fmtLocal(day), slot: cur, seq: seqCounters[cur],
