@@ -824,7 +824,7 @@ v21.51-mobile-split  2026-10-10
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.25">
+    <meta name="app-version" content="22.27">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -9109,6 +9109,18 @@ function renderSettlement(mc) {
         }
         // 【v22.12】折叠旧算法留下的「同一任务上午+下午各一行」脏片段。
         // 只有剩余总时长能放进首个片段所在时段时才折叠；长任务跨时段行为不变。
+        // 【v22.26】时段内排序：按积分降序（积分大的排前面），同分用 seq 保持稳定。
+        //   为什么用积分排序：实际用起来"想调顺序"本质是想说"这件事更重要"，
+        //   而积分本来就是这个意思。改一个数字比拖动/上移下移更简单，
+        //   壁纸模式下也不会误触。seq 退化为同分时的稳定次序，
+        //   避免两个同分任务每次刷新都互换位置。
+        //   ★ 桌面看板 v22.22 用同一口径（-score, seq），两端显示顺序一致。
+        function _wbSortSlotRows(a, b) {
+            const sa = parseInt(a && a.score, 10) || 0;
+            const sb = parseInt(b && b.score, 10) || 0;
+            if (sb !== sa) return sb - sa;
+            return (parseInt(a && a.seq, 10) || 0) - (parseInt(b && b.seq, 10) || 0);
+        }
         function _slotsCollapseSplits(plans, cfg) {
             const out = [];
             const groups = {};
@@ -9761,8 +9773,8 @@ function renderSettlement(mc) {
                     (map[d] = map[d] || { am: [], pm: [] })[sl].push(p);
                   });
                   Object.keys(map).forEach(function(d){
-                    map[d].am.sort(function(a,b){return (a.seq||0)-(b.seq||0);});
-                    map[d].pm.sort(function(a,b){return (a.seq||0)-(b.seq||0);});
+                    map[d].am.sort(_wbSortSlotRows);
+                    map[d].pm.sort(_wbSortSlotRows);
                   });
                   _wbPlanDayMap = map;
                 }
@@ -9913,10 +9925,22 @@ function renderSettlement(mc) {
             //   于是「删掉的任务又以新 id 出现在云端」（用户实测：刷新后回来）。
             //   现在把 done 行放进 preserved，最后原样并入 out，保证 id 永不变化。
             const preserved = future.filter(function(p) { return String(p.status || '') === 'done'; });
+            // 【v22.27】明确排到「今天之后」的任务原样保留，不回收重排。
+            //   原实现把所有 plan_date >= 今天 的未完成任务都收进 agg 重排，
+            //   于是用户在详情里把任务改到明天/下周，下一次排程就把它拉回今天
+            //   （桌面端同源问题，v22.23 已修）。改日期是用户的明确意图，
+            //   算法不该推翻它。pinned 里的行只占容量、不参与重排。
+            const pinned = future.filter(function(p) {
+                return (p.plan_date || '') > tstr
+                    && (p.status === 'planned' || p.status === 'carried')
+                    && !_tombNow.has(String(p.id));
+            });
+            const _pinnedIds = new Set(pinned.map(function(p) { return String(p.id); }));
             const agg = {};
             future.forEach(function(p) {
                 if (p.status !== 'planned' && p.status !== 'carried') return;
                 if (_tombNow.has(String(p.id))) return;   // 【v22.23】已删除的片段不再入队
+                if (_pinnedIds.has(String(p.id))) return;  // 【v22.27】未来任务不重排
                 const key = p.task_id || p.title;
                 if (!agg[key]) {
                     agg[key] = { title: p.title, score: p.score || 5, est_min: 0, task_id: p.task_id || null,
@@ -9946,7 +9970,7 @@ function renderSettlement(mc) {
                 return ((a._isNew ? 0 : 1) - (b._isNew ? 0 : 1)) || (b.score - a.score) || (a.est_min - b.est_min);
             });
             // 【v22.23】done 行原样先并入，保证其 id/状态/时长完全不被重排改写
-            const out = locked.slice().concat(preserved);
+            const out = locked.slice().concat(preserved).concat(pinned);   // 【v22.27】未来任务原样并入
             // 【v22.23】可复用 id 池：同一任务再次排入时优先沿用原 id。
             //   原实现无条件 'plan_'+Date.now()+'_'+seq 生成新 id → 每次重排整批换号，
             //   墓碑按旧 id 记，自然拦不住新号，表现为「删掉的任务刷新后又回来」。
@@ -9969,9 +9993,25 @@ function renderSettlement(mc) {
             const _takenIds = {};
             locked.forEach(function(p) { if (p.id) _takenIds[String(p.id)] = 1; });
             preserved.forEach(function(p) { if (p.id) _takenIds[String(p.id)] = 1; });
+            pinned.forEach(function(p) { if (p.id) _takenIds[String(p.id)] = 1; });
             const base = tstr.split('-').map(Number);
             const seqCounters = { am: 0, pm: 0 };
             const used = {};
+            // 【v22.27】未来任务与今天已完成行已占用的容量要计入，
+            //   否则同一天的后续排程会把这段时间当成空的。
+            pinned.concat(preserved).forEach(function(p) {
+                const ds = String(p.plan_date || '').slice(0, 10);
+                if (!ds) return;
+                const sl = (p.slot === 'pm') ? 'pm' : 'am';
+                const seg = (p.seg_min == null)
+                    ? Math.max(0, (parseInt(p.est_min || 0, 10) || 0) - (parseInt(p.recorded_min || 0, 10) || 0))
+                    : (parseInt(p.seg_min, 10) || 0);
+                const k = ds + '_' + sl;
+                used[k] = (used[k] || 0) + seg;
+                if (seqCounters[sl] != null) {
+                    seqCounters[sl] = Math.max(seqCounters[sl], (parseInt(p.seq || 0, 10) || 0) + 1);
+                }
+            });
             const finish = {};
             let guard = 0, idSeq = 0;
             const stamp = new Date().toISOString();
@@ -10068,8 +10108,8 @@ function renderSettlement(mc) {
                         (map[d] = map[d] || { am: [], pm: [] })[sl].push(p);
                     });
                     Object.keys(map).forEach(function(d) {
-                        map[d].am.sort(function(a, b) { return (a.seq || 0) - (b.seq || 0); });
-                        map[d].pm.sort(function(a, b) { return (a.seq || 0) - (b.seq || 0); });
+                        map[d].am.sort(_wbSortSlotRows);
+                        map[d].pm.sort(_wbSortSlotRows);
                     });
                 }
                 _wbSlotsPlanMap = map;
