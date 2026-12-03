@@ -824,7 +824,7 @@ v21.51-mobile-split  2026-10-10
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.27">
+    <meta name="app-version" content="22.29">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -956,6 +956,20 @@ body { background:var(--bg); display:flex; height:100vh; overflow:hidden; color:
 .ui22-inbox-edit-row .ib-proj { flex:1; min-width:150px; }
 .ui22-inbox-edit-row .ib-score { width:62px; }
 .ui22-inbox-edit-row .ib-est { width:84px; }
+/* v22.28 收件箱四字段：来源/截止/硬节点/下一步 */
+.ui22-inbox-edit-row .ib-origin { width:88px; }
+.ui22-inbox-edit-row .ib-due { width:132px; }
+.ui22-inbox-edit-row .ib-next { flex:1; min-width:150px; }
+.ui22-inbox-edit-row .ib-hard { display:flex; align-items:center; gap:4px; font-size:12px;
+  white-space:nowrap; color:var(--text-secondary,#64748b); cursor:pointer; }
+.ui22-inbox-edit-row .ib-hard input { width:14px; height:14px; margin:0; cursor:pointer; }
+/* 硬节点且今天到期：整行左侧标红条，提示必须今天处理 */
+.ui22-inbox-edit-row.ib-urgent { border-left:3px solid #dc2626; background:#fef2f2; }
+/* v22.29 节点行：卡点标记 + 等待天数（桌面端填写，网页端只读展示） */
+.node-blk { color:#b45309; font-size:12px; cursor:help; flex-shrink:0; }
+.node-wait { color:#dc2626; font-size:11px; font-weight:700; cursor:help; flex-shrink:0; }
+.m-task-node-blk { color:#b45309; font-size:12px; flex-shrink:0; }
+.m-task-node-date { color:#94a3b8; font-size:11px; flex-shrink:0; }
 .ui22-addrow.full { flex-wrap:wrap; }
 .ui22-addrow.full .form-input.a-title { flex:2; min-width:180px; }
 .ui22-addrow.full .form-input.a-proj { flex:1; min-width:160px; }
@@ -6333,8 +6347,12 @@ function renderHome(mc) {
               `}
             </div>
             <div class="card">
-              <div class="card-header"><h3>📝 今日待办</h3></div>
-              <div style="max-height:200px;overflow-y:auto;">${tasks.map(t => `<div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid #f1f5f9;"><input type="checkbox" ${t.completed?'checked':''} onchange="toggleTask('${t.id}',this.checked)"><span style="flex:1;">${esc(t.title)}</span><span style="font-size:10px;color:#94a3b8;">${t.dueDate||''}</span><button class="btn btn-xs btn-ghost" onclick="editTask('${t.id}')">✎</button><button class="btn btn-xs btn-ghost" onclick="deleteTask('${t.id}')">✕</button></div>`).join('') || '<div class="empty-state">暂无待办</div>'}</div>
+              <div class="card-header"><h3>📝 今日待办</h3>
+                <span class="tag" id="focusBadge"></span></div>
+              <!-- v22.28 今日推进 1–3 件：原列表是所有未完成任务，没有"今天做哪几件"的概念。
+                   选中后置顶并加 ★，最多 3 条；按硬截止→关键路径→客户权重→先来后到选。 -->
+              <div id="focusHost" style="margin-bottom:8px;"></div>
+              <div style="max-height:200px;overflow-y:auto;">${tasks.map(t => `<div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid #f1f5f9;"><input type="checkbox" ${t.completed?'checked':''} onchange="toggleTask('${t.id}',this.checked)"><span style="flex:1;">${esc(t.title)}</span><span style="font-size:10px;color:#94a3b8;">${t.dueDate||''}</span><button class="btn btn-xs" onclick="toggleTodayFocus(&quot;${t.id}&quot;)" title="加入/移出今日推进">${loadTodayFocus().ids.indexOf(String(t.id))>=0?'★':'☆'}</button><button class="btn btn-xs btn-ghost" onclick="editTask('${t.id}')">✎</button><button class="btn btn-xs btn-ghost" onclick="deleteTask('${t.id}')">✕</button></div>`).join('') || '<div class="empty-state">暂无待办</div>'}</div>
               <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;align-items:center;">
                 <select id="todoProj" style="padding:6px 12px;border-radius:30px;border:1px solid #e2e8f0;font-size:13px;background:#fff;"><option value="">通用</option>${active.map(p => `<option value="${p.id}">${esc(p.company)}-${esc(getTplName(p.templateId))}</option>`).join('')}</select>
                 <input id="quickLog" placeholder="记录工作日志（不生成待办）" onkeydown="if(event.key==='Enter')quickLog()" style="flex:1;padding:6px 12px;border-radius:30px;border:1px solid #e2e8f0;font-size:13px;">
@@ -6348,6 +6366,9 @@ function renderHome(mc) {
             </div>
           `;
         
+        // 【v22.28】渲染今日推进区（1–3 件）
+        try { renderFocusArea(); } catch (e) { console.warn('焦点区渲染失败:', e); }
+
         // 渲染图表（异常保护）
         try {
             renderCharts(pen.length, prog.length, done.length, active);
@@ -6510,20 +6531,31 @@ function renderHome(mc) {
         function shelveProject(pid) {
             const p = appData.projects.find(pr => pr.id === pid);
             if (!p) return;
+            // 【v22.29】搁置时同时问"预计什么时候恢复"（可留空）。
+            //   只有原因没有恢复时间的搁置，会变成"忘了它还在搁着"；
+            //   恢复日期到了在搁置页标红提醒，比让人定期翻一遍列表可靠。
             showPrompt('请输入搁置原因：', '', function(reason) {
                 if (reason === null || reason === undefined) return;
                 if (reason.trim() === '') { showAlert('搁置原因不能为空'); return; }
+                showPrompt('预计恢复日期（YYYY-MM-DD，可留空）：', '', function(pauseUntil) {
+                const _pu = String(pauseUntil || '').trim();
+                if (_pu && !/^\d{4}-\d{2}-\d{2}$/.test(_pu)) {
+                    showAlert('日期格式应为 YYYY-MM-DD');
+                    return;
+                }
                 const _shelvedData = _stashProjectTasks(p, pid);
                 // 【v21.59】记录级修改时间戳：搁置是"归属变更"，必须让云端知道这行刚被本机改过，
                 // 否则其它浏览器实例的整表上传会用旧归属（还在主表）覆盖回来 → 表现为"搁置后又跳回"。
                 markModified(_shelvedData);
-                appData.shelved.push({ projectData: _shelvedData, reason: reason.trim(), shelvedAt: fmtLocal() });
+                appData.shelved.push({ projectData: _shelvedData, reason: reason.trim(),
+                                       shelvedAt: fmtLocal(), pauseUntil: _pu || '' });
                 appData.projects = appData.projects.filter(pr => pr.id !== pid);
                 appData.tasks = appData.tasks.filter(t => t.projectId !== pid);
                 saveData();
                 syncSettlementsWithProjects();
                 renderHome(document.getElementById('mainContent'));
-                showToast('✅ 项目已搁置');
+                showToast('✅ 项目已搁置' + (_pu ? ('，预计 ' + _pu + ' 恢复') : ''));
+                }, function() {});
             }, function() {});
         }
 
@@ -7575,11 +7607,15 @@ function renderProjects(mc) {
                             <div class="m-task-card-detail">
                               ${p.nodes.map((n, idx) => {
                                 const checked = (window._selectedNodes?.[p.id] || []).includes(idx);
+                                const _due2 = String(n.planDate || n.dueDate || '').slice(0, 10);
+                                const _blk2 = String(n.blocker || '').trim();
                                 return `<div class="m-task-node-row">
                                   <div class="m-task-node-check ${checked?'checked':''}" onclick="event.stopPropagation(); toggleMobileNodeSelect('${p.id}',${idx},this)">
                                     ${checked?'✓':''}
                                   </div>
                                   <span class="m-task-node-name" style="${n.status==='done'?'text-decoration:line-through;color:#94a3b8;':''}">${esc(n.name)}</span>
+                                  ${_due2 ? `<span class="m-task-node-date" title="计划完成">${esc(_due2.slice(5))}</span>` : ''}
+                                  ${_blk2 ? `<span class="m-task-node-blk" title="${esc(_blk2)}">⚠</span>` : ''}
                                   <span class="m-task-node-status ${n.status||'pending'}">${n.status==='done'?'已完成':n.status==='progress'?'进行中':'未开始'}</span>
                                 </div>`;
                               }).join('')}
@@ -7603,10 +7639,15 @@ function renderProjects(mc) {
                             <div class="progress-bar"><div class="progress-fill ${progressClass(pct)}" style="width:${pct}%;"></div></div>
                             ${p.nodes.map((n, idx) => {
                               const checked = (window._selectedNodes?.[p.id] || []).includes(idx);
+                              const _blk = String(n.blocker || '').trim();
+                              const _due = String(n.planDate || n.dueDate || '').slice(0, 10);
+                              const _wait = _nodeWaitDays(n);
                               return `<div class="node-check-row">
                                 <input type="checkbox" ${checked?'checked':''} onclick="event.stopPropagation(); toggleNodeSelection('${p.id}',${idx},this.checked)">
                                 <span class="node-name" style="${n.status==='done'?'text-decoration:line-through;color:#94a3b8;':''}">${esc(n.name)} (${n.status==='done'?'已完成':n.status==='progress'?'进行中':'未开始'})</span>
-                                <span class="node-date">${n.planDate || ''}</span>
+                                ${_due ? `<span class="node-date" title="计划完成">${esc(_due.slice(5))}</span>` : '<span class="node-date"></span>'}
+                                ${_blk ? `<span class="node-blk" title="${esc(_blk)}">⚠</span>` : ''}
+                                ${(_wait !== null && _wait > 3 && n.status !== 'done') ? `<span class="node-wait" title="停留在当前状态 ${_wait} 天">${_wait}天</span>` : ''}
                               </div>`;
                             }).join('')}
                             <div class="selected-count">已选: ${(window._selectedNodes?.[p.id]||[]).length} 个节点</div>
@@ -9003,15 +9044,28 @@ function renderSettlement(mc) {
             const score = Math.max(1, Math.min(10, parseInt(g('inboxScore'), 10) || 5));
             const est = Math.max(5, Math.min(6000, parseInt(g('inboxEst'), 10) || 60));
             const proj = g('inboxProj');   // node:节点 / task:任务 / 空
+            // 【v22.28】四字段分诊：来源 / 截止 / 是否硬节点 / 下一步
+            //   注意不要复用 source（它是转入路由指针 node:/task:/inbox），
+            //   所以来源字段用 origin。
+            const origin = g('inboxOrigin') || '其它';
+            const dueDate = g('inboxDue') || '';
+            const isHard = document.getElementById('inboxHard')?.checked ? true : false;
+            const nextAction = g('inboxNext');
             arr.push({ id: 'inbox_' + Date.now(), title: title, score: score, est_min: est,
-                       source: proj || 'inbox', task_id: null, createdAt: fmtLocal() });
+                       source: proj || 'inbox', task_id: null, createdAt: fmtLocal(),
+                       origin: origin, dueDate: dueDate,
+                       isHardDeadline: isHard, nextAction: nextAction });
             saveInbox(arr);
             inp.value = '';
             const sEl = document.getElementById('inboxScore'); if (sEl) sEl.value = '5';
             const eEl = document.getElementById('inboxEst'); if (eEl) eEl.value = '60';
             const pEl = document.getElementById('inboxProj'); if (pEl) pEl.value = '';
+            const oEl = document.getElementById('inboxOrigin'); if (oEl) oEl.value = '';
+            const dEl = document.getElementById('inboxDue'); if (dEl) dEl.value = '';
+            const hEl = document.getElementById('inboxHard'); if (hEl) hEl.checked = false;
+            const nEl = document.getElementById('inboxNext'); if (nEl) nEl.value = '';
             renderInbox(document.getElementById('mainContent'), { skipCloud: true });   // 【v22.20 #5】乐观渲染，不回读
-            showToast('✅ 已收入收件箱（估时/积分/项目已记录）');
+            showToast('✅ 已收入收件箱');
         }
         function deleteInboxItem(id) {
             const rest = loadInbox().filter(x => String(x.id) !== String(id));
@@ -9032,6 +9086,12 @@ function renderSettlement(mc) {
             item.score = Math.max(1, Math.min(10, parseInt(g('ib_score_'), 10) || 5));
             item.est_min = Math.max(5, Math.min(6000, parseInt(g('ib_est_'), 10) || 60));
             item.source = g('ib_proj_') || 'inbox';
+            // 【v22.28】四字段一并保存
+            item.origin = g('ib_origin_') || '';
+            item.dueDate = g('ib_due_') || '';
+            const hardEl = document.getElementById('ib_hard_' + id);
+            item.isHardDeadline = !!(hardEl && hardEl.checked);
+            item.nextAction = g('ib_next_') || '';
             saveInbox(arr);
             showToast('✅ 已保存字段');
         }
@@ -9052,8 +9112,17 @@ function renderSettlement(mc) {
             const est = Math.max(5, Math.min(6000, parseInt(g('ib_est_') || item.est_min, 10) || 60));
             const proj = g('ib_proj_') || item.source || 'inbox';
             if (!title) { finish(); showToast('⚠️ 任务名不能为空'); return; }
+            // 【v22.28】下一步动作 / 硬节点一并带入时段安排：
+            //   note 列已存在（桌面详情弹窗也可编辑），reason 供周报「未完成与原因」读取；
+            //   硬节点传给排程函数优先占位。
+            const nextAction = g('ib_next_') || item.nextAction || '';
+            const hardEl = document.getElementById('ib_hard_' + id);
+            const isHard = hardEl ? !!hardEl.checked : !!item.isHardDeadline;
+            const dueDate = g('ib_due_') || item.dueDate || '';
             const payload = { title: title, score: score, est_min: est,
-                              task_id: item.task_id || null, source: proj === 'inbox' ? 'inbox' : proj };
+                              task_id: item.task_id || null, source: proj === 'inbox' ? 'inbox' : proj,
+                              note: nextAction, reason: nextAction,
+                              isHardDeadline: isHard, dueDate: dueDate };
             withTimeoutFallback(commitInboxToPlans([payload]), 15000, false).then(function(ok) {
                 if (!ok) {
                     finish();
@@ -9098,11 +9167,24 @@ function renderSettlement(mc) {
             const projKind = projVal.indexOf('node:') === 0 ? 'node' : (projVal.indexOf('task:') === 0 ? 'task' : '');
             const bare = (projVal === 'inbox' || projVal === 'new') ? '' : (projKind ? projVal.slice(projKind.length + 1) : projVal);
             const selOpts = _deskProjectOptions(bare, projKind);
-            return '<div class="ui22-inbox-edit-row">'
+            // 【v22.28】四字段：来源 / 截止 / 硬节点 / 下一步。老数据没有这些字段，
+            //   渲染时给空值兜底，不报错；保存后自动补齐。
+            const origin = String(x.origin || '');
+            const due = String(x.dueDate || '');
+            const hard = x.isHardDeadline ? ' checked' : '';
+            const next = String(x.nextAction || '');
+            // 硬节点且 24 小时内 → 行首标红，提示"这条必须今天进日历"
+            const today = fmtLocal(new Date());
+            const urgent = x.isHardDeadline && due && due <= today;
+            return '<div class="ui22-inbox-edit-row' + (urgent ? ' ib-urgent' : '') + '">'
                 + '<input class="form-input ib-title" id="ib_title_' + id + '" value="' + esc(x.title || '') + '" placeholder="任务名">'
                 + '<select class="form-input ib-proj" id="ib_proj_' + id + '" title="关联项目（项目节点/任务）">' + selOpts + '</select>'
                 + '<input class="form-input ib-score" type="number" min="1" max="10" id="ib_score_' + id + '" value="' + (x.score || 5) + '" title="积分">'
                 + '<input class="form-input ib-est" type="number" min="5" max="6000" step="5" id="ib_est_' + id + '" value="' + (x.est_min || 60) + '" title="估时(分钟)">'
+                + '<input class="form-input ib-origin" id="ib_origin_' + id + '" value="' + esc(origin) + '" placeholder="来源" title="谁给的：电话/微信/邮件/会议/现场" style="max-width:92px;">'
+                + '<input class="form-input ib-due" type="date" id="ib_due_' + id + '" value="' + esc(due) + '" title="截止日期">'
+                + '<label class="ib-hard" title="硬截止：必须按期完成"><input type="checkbox" id="ib_hard_' + id + '"' + hard + '> 硬</label>'
+                + '<input class="form-input ib-next" id="ib_next_' + id + '" value="' + esc(next) + '" placeholder="下一步（等谁/等什么）" title="下一步动作；等资料时写「等XX，预计X月X日」">'
                 + '<button class="btn btn-sm btn-primary" data-ibtn="' + id + '" onclick="inboxToPlan(\'' + id + '\')">转入安排</button>'
                 + '<button class="btn btn-xs btn-ghost" onclick="deleteInboxItem(\'' + id + '\')">删除</button>'
                 + '</div>';
@@ -9641,6 +9723,25 @@ function renderSettlement(mc) {
                     <input id="inboxEst" class="form-input a-est" type="number" min="5" max="6000" step="5" value="60" title="估时(分钟)">
                     <button class="btn btn-primary" onclick="addInboxItem()">＋ 收入</button>
                   </div>
+                  <!-- v22.28 四字段分诊：来源/截止/硬节点/下一步。不填也能收入，填了就能照决策卡分诊 -->
+                  <div class="ui22-addrow full" style="margin-top:6px;">
+                    <input id="inboxOrigin" class="form-input" list="inboxOriginList" placeholder="来源（谁给的）" title="来源：电话/微信/邮件/会议/现场/领导" style="max-width:150px;">
+                    <datalist id="inboxOriginList">
+                      <option value="电话"><option value="微信"><option value="邮件">
+                      <option value="会议"><option value="现场"><option value="领导"><option value="其它">
+                    </datalist>
+                    <input id="inboxDue" class="form-input" type="date" title="截止日期（可选）" style="max-width:150px;">
+                    <label style="display:flex;align-items:center;gap:5px;font-size:12.5px;white-space:nowrap;color:var(--text-secondary,#64748b);">
+                      <input id="inboxHard" type="checkbox" title="勾选=硬截止，必须当天或按期完成"> 硬节点
+                    </label>
+                    <input id="inboxNext" class="form-input" list="inboxNextList" placeholder="下一步动作（等谁/等什么）" style="flex:1;min-width:180px;">
+                    <datalist id="inboxNextList">
+                      <option value="看现场：10:30 前确认能否约次日">
+                      <option value="备案：排下午沟通块">
+                      <option value="等资料：等XX，预计X月X日">
+                      <option value="硬截止：立即进日历">
+                    </datalist>
+                  </div>
                 </div>
                 <div class="card">
                   <div class="card-header"><h3>📋 待转入任务</h3><span class="tag">${arr.length} 条</span></div>
@@ -9960,6 +10061,8 @@ function renderSettlement(mc) {
                 queue.push({ title: it.title, score: it.score || 5, est_min: est,
                              task_id: it.task_id || null, source: it.source || 'manual',
                              carry_from: null,
+                             // 【v22.28】下一步动作随插单带入（写入 task_plans.note/reason）
+                             note: it.note || '', reason: it.reason || '',
                              _anchor: it._anchor || _slotsInsertAnchor(cfg, tstr, now, est),
                              _isNew: true });
             });
@@ -10064,7 +10167,8 @@ function renderSettlement(mc) {
                         task_id: item.task_id, title: item.title, score: item.score,
                         est_min: item.est_min, recorded_min: 0, seg_min: take,
                         plan_date: fmtLocal(day), slot: cur, seq: seqCounters[cur],
-                        status: 'planned', carry_from: item.carry_from, reason: null, note: '',
+                        status: 'planned', carry_from: item.carry_from,
+                        reason: item.reason || null, note: item.note || '',   // 【v22.28】带入下一步
                         source: item.source || 'manual',
                         created_at: stamp, updated_at: stamp
                     });
@@ -10655,7 +10759,12 @@ function renderLogs(mc) {
                 </div>
                 <div class="log-input-area" style="margin-top:10px;">
                     <textarea id="logContent" placeholder="输入工作日志..." style="width:100%;height:100px;max-height:40vh;padding:12px;border:1px solid var(--m-border);border-radius:10px;font-size:16px;"></textarea>
-                    <button class="btn btn-primary" style="margin-top:8px;width:100%;" onclick="addWorkLog()">保存日志</button>
+                    <div style="display:flex;gap:8px;margin-top:8px;">
+                      <button class="btn btn-primary" style="flex:1;" onclick="addWorkLog()">保存日志</button>
+                      <!-- v22.28 断点三行：下班前用，停在哪 / 为什么停 / 下次第一步 -->
+                      <button class="btn" style="flex:1;background:#fff7ed;color:#b45309;border:1px solid #fed7aa;"
+                        onclick="openBreakpointDialog()" title="下班前写：停在哪 / 为什么停 / 下次第一步">⏸ 写断点</button>
+                    </div>
                 </div>
                 <div style="margin-top:16px;">
                     <h4 style="color:var(--primary);font-size:14px;margin-bottom:8px;">历史日志</h4>
@@ -10777,7 +10886,52 @@ function commitWorkLog(pid, content, dateVal, type, successCb) {
     return Promise.resolve();
 }
 
-function addWorkLog() {
+// ===== 【v22.28】断点三行 =====
+// 下班前花 2 分钟写：停在哪 / 为什么停 / 下次第一步。
+// 存储方式：仍是一行 work_logs，type='breakpoint'，三段拼进 content——
+//   这样不改 mapWorkLog 白名单，云端拉取不会丢；周报按 type 筛选即可取到。
+// 为什么不单独建表：那会变成第二份真相源，还要补默认值、快照、同步三处。
+function openBreakpointDialog() {
+    const today = fmtLocal(new Date());
+    const html = '<div class="modal" style="max-width:560px;">'
+        + '<button class="close-btn" onclick="closeModal()">✕</button>'
+        + '<h3 style="font-size:16px;margin-bottom:6px;">⏸ 断点（' + today + '）</h3>'
+        + '<p style="font-size:12px;color:#6c7a94;margin-bottom:12px;">'
+        + '下班前写三行，明天开工不用回忆。写完会作为一条日志保存。</p>'
+        + '<div style="display:flex;flex-direction:column;gap:10px;">'
+        + '<label style="font-size:13px;font-weight:600;">① 停在哪</label>'
+        + '<input id="bpStop" class="form-input" placeholder="例：环评第3章 废气源强表" style="padding:8px 10px;">'
+        + '<label style="font-size:13px;font-weight:600;">② 为什么停</label>'
+        + '<input id="bpWhy" class="form-input" placeholder="例：等监测数据" style="padding:8px 10px;">'
+        + '<label style="font-size:13px;font-weight:600;">③ 下次第一步</label>'
+        + '<input id="bpNext" class="form-input" placeholder="例：补齐源强表后跑大气预测" style="padding:8px 10px;">'
+        + '</div>'
+        + '<div style="margin-top:14px;display:flex;gap:8px;justify-content:flex-end;">'
+        + '<button class="btn btn-ghost" onclick="closeModal()">取消</button>'
+        + '<button class="btn btn-primary" id="bpSave">保存断点</button></div></div>';
+    const overlay = createModal(html);
+    overlay.querySelector('#bpSave').addEventListener('click', function() {
+        const stop = (document.getElementById('bpStop').value || '').trim();
+        const why = (document.getElementById('bpWhy').value || '').trim();
+        const next = (document.getElementById('bpNext').value || '').trim();
+        if (!stop && !why && !next) { showToast('请至少填一项'); return; }
+        // 结构化文本：固定前缀，便于周报与检索按段解析
+        const content = '断点｜停在哪：' + (stop || '—')
+                      + '｜为什么停：' + (why || '—')
+                      + '｜下次第一步：' + (next || '—');
+        // 复用现有日志入口：把文本塞进 textarea 再调 addWorkLog('breakpoint')
+        const ta = document.getElementById('logContent');
+        if (ta) ta.value = content;
+        closeModal();
+        addWorkLog('breakpoint');
+    });
+}
+
+function addWorkLog(logType) {
+    // 【v22.28】logType：'daily'（日常，默认）或 'breakpoint'（断点三行）。
+    //   断点仍是一行 work_logs，只是 type 不同、content 存结构化三段——
+    //   这样不用改 mapWorkLog 的同步白名单，云端拉取也不会丢。
+    const type = (logType === 'breakpoint') ? 'breakpoint' : 'daily';
     const content = document.getElementById('logContent')?.value.trim();
     if (!content) return;
     // 读取日期（默认今天），支持补写
@@ -10790,7 +10944,7 @@ function addWorkLog() {
     appData.workLogs.push({
         id: _newLogId,
         date: dateVal,
-        type: 'daily',
+        type: type,
         projectId: projectId,
         content: content
     });
@@ -10879,17 +11033,23 @@ function renderShelved(mc) {
           </div>
           <div class="table-wrap m-cards" id="shelvedTableWrap">
             <table>
-              <thead><tr><th>项目</th><th>公司</th><th>搁置日期</th><th>原因</th><th>操作</th></tr></thead>
+              <thead><tr><th>项目</th><th>公司</th><th>搁置日期</th><th>原因</th><th>预计恢复</th><th>操作</th></tr></thead>
               <tbody>
-                ${items.map((s, i) => `
-                  <tr>
+                ${items.map((s, i) => {
+                  // 【v22.29】恢复日期到了却还搁着 → 整行标黄提醒"该重启或改期了"
+                  const _pu = String(s.pauseUntil || '');
+                  const _today = fmtLocal(new Date());
+                  const _overdue = _pu && _pu <= _today;
+                  return `
+                  <tr style="${_overdue ? 'background:#fffbeb;' : ''}">
                     <td>${esc(getTplName(s.projectData.templateId))}</td>
                     <td>${esc(s.projectData.company)}</td>
                     <td>${formatDateISO(s.shelvedAt) || '未知'} <button class="btn btn-xs btn-info" onclick="editSingleShelvedDate('${s.projectData.id}')">📅</button></td>
                     <td>${esc(s.reason||'')}</td>
+                    <td>${_pu ? (esc(_pu) + (_overdue ? ' <b style="color:#dc2626;">已到期</b>' : '')) : '<span style="color:#94a3b8;">—</span>'}</td>
                     <td><button class="btn btn-sm" onclick="restartS('${s.projectData.id}')">重启</button></td>
-                  </tr>
-                `).join('') || '<tr><td colspan="5" class="empty-state">无搁置项目</td></tr>'}
+                  </tr>`;
+                }).join('') || '<tr><td colspan="6" class="empty-state">无搁置项目</td></tr>'}
               </tbody>
             </table>
           </div>
@@ -11136,11 +11296,15 @@ function openWeeklyTemplateEditor() {
 }
 // 【v22.20 #2】方案B：默认模板不动，用户主动点「套用五段式」才把周报字段换成五段式。
 const FIVE_PART_WEEKLY_FIELDS = ['本周完成', '关键进展', '未完成与原因', '下周三件事', '卡点与求助'];
+// 【v22.29】追加「工时分布」：日志没有耗时字段（mapWorkLog 只同步五项），
+//   所以从日历 task_plans 的分钟数反推——比给日志加字段便宜，且数据本来就在。
+const WEEKLY_EXTRA_FIELDS = ['工时分布'];
 function applyFivePartTemplate() {
     window._reportType = 'weekly';   // 在月报页点也能用：先切回周报
     if (!appData.reportTemplates) appData.reportTemplates = { weekly: [], monthly: [] };
     const ct = weeklyDraftContents();
     FIVE_PART_WEEKLY_FIELDS.forEach(function(f) { if (ct[f] === undefined) ct[f] = ''; });
+    WEEKLY_EXTRA_FIELDS.forEach(function(f) { if (ct[f] === undefined) ct[f] = ''; });
     appData.reportTemplates.weekly = FIVE_PART_WEEKLY_FIELDS.slice();
     unmarkReportFields('weekly', FIVE_PART_WEEKLY_FIELDS);  // 让五段式字段能自动生成内容
     saveData();
@@ -11751,6 +11915,105 @@ function renderTemplates(mc) {
         // 报告模板（完整，含自动生成内容）
         // ============================================================
 // 【v22.19】五段式字段的共享数据源：报告模板编辑器与收件箱周报卡片都走这里
+// ===== 【v22.28】今日推进 1–3 件 =====
+// 存在 notes 表 id='today_focus'，内容 {date:'YYYY-MM-DD', ids:[taskId,...]}。
+// 为什么独立于 tasks：这是"今天选哪几件"的临时决策，不是任务属性——
+//   写进 tasks 会污染任务表、还要改 mapTask 白名单；按日期存一天一换更干净。
+const TODAY_FOCUS_ID = 'today_focus';
+let _focusCache = null;
+function loadTodayFocus() {
+    if (_focusCache) return _focusCache;
+    try {
+        const raw = localStorage.getItem('wb_today_focus_v1');
+        _focusCache = raw ? JSON.parse(raw) : { date: '', ids: [] };
+    } catch (e) { _focusCache = { date: '', ids: [] }; }
+    if (!_focusCache || typeof _focusCache !== 'object') _focusCache = { date: '', ids: [] };
+    if (!Array.isArray(_focusCache.ids)) _focusCache.ids = [];
+    // 跨天自动清空：昨天的焦点不该带到今天
+    if (_focusCache.date !== fmtLocal(new Date())) { _focusCache = { date: fmtLocal(new Date()), ids: [] }; }
+    return _focusCache;
+}
+function saveTodayFocus(f) {
+    _focusCache = f;
+    try { localStorage.setItem('wb_today_focus_v1', JSON.stringify(f)); } catch (e) {}
+    if (!supabaseClient || !getSupabaseConfig()) return;
+    // 上云：upsert notes(id='today_focus')，让桌面端也能看到今天选了哪几件
+    try {
+        supabaseClient.from('notes').upsert({
+            id: TODAY_FOCUS_ID,
+            content: JSON.stringify(f),
+            updated_at: new Date().toISOString()
+        }, { onConflict: 'id' }).then(function(res) {
+            if (res.error) console.warn('[v22.28] 焦点上云失败:', res.error);
+        });
+    } catch (e) {}
+}
+function toggleTodayFocus(taskId) {
+    const f = loadTodayFocus();
+    const id = String(taskId);
+    const i = f.ids.indexOf(id);
+    if (i >= 0) {
+        f.ids.splice(i, 1);
+    } else {
+        if (f.ids.length >= 3) { showToast('今天最多选 3 件，先取消一件'); return; }
+        f.ids.push(id);
+    }
+    saveTodayFocus(f);
+    renderFocusArea();
+    showToast(i >= 0 ? '已从今日推进移除' : '✓ 加入今日推进（' + f.ids.length + '/3）');
+}
+function renderFocusArea() {
+    const host = document.getElementById('focusHost');
+    const badge = document.getElementById('focusBadge');
+    if (!host) return;
+    const f = loadTodayFocus();
+    const all = appData.tasks || [];
+    const picked = f.ids.map(function(id) { return all.find(function(t) { return String(t.id) === String(id); }); })
+                        .filter(Boolean);
+    if (badge) badge.textContent = picked.length ? ('今日推进 ' + picked.length + '/3') : '';
+    if (!picked.length) {
+        host.innerHTML = '<div style="font-size:12px;color:#94a3b8;padding:4px 0;">还没有选定今日推进 —— 从下面挑 1–3 件，选完会置顶在这里</div>';
+        return;
+    }
+    host.innerHTML = '<div style="font-size:12px;font-weight:600;color:#b45309;margin-bottom:4px;">🎯 今日推进</div>'
+        + picked.map(function(t) {
+            const od = t.dueDate && t.dueDate < fmtLocal(new Date());
+            return '<div style="display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:8px;'
+                + 'background:#fffbeb;border:1px solid #fde68a;margin-bottom:4px;">'
+                + '<span style="flex:1;font-size:13px;font-weight:600;">' + esc(t.title) + '</span>'
+                + (od ? '<span style="font-size:11px;color:#dc2626;">逾期</span>' : '')
+                + '<button class="btn btn-xs btn-ghost" onclick="toggleTodayFocus(&quot;' + t.id + '&quot;)" title="移出今日推进">✕</button>'
+                + '</div>';
+        }).join('');
+}
+function focusRowButton(taskId) {
+    const f = loadTodayFocus();
+    const on = f.ids.indexOf(String(taskId)) >= 0;
+    return '<button class="btn btn-xs ' + (on ? 'btn-primary' : 'btn-ghost') + '" '
+        + 'onclick="toggleTodayFocus(&quot;' + taskId + '&quot;)" title="' + (on ? '移出今日推进' : '加入今日推进（最多3件）') + '">'
+        + (on ? '★' : '☆') + '</button>';
+}
+
+// 【v22.29】节点在当状态停留天数：用 statusAt（桌面节点编辑弹窗写入）。
+// 没有该字段时返回 null —— 宁可不显示，也不猜一个数字（猜出来的"0 天"会误导）。
+function _nodeWaitDays(n) {
+    // 【v22.29】按本地日历日相减，不做毫秒除法——后者遇到夏令时/时区偏移
+    //   会算出 5.96 天再四舍五入成 6 或 7，同一份数据在不同机器上显示不一致。
+    try {
+        const raw = String((n && n.statusAt) || '').trim();
+        if (!raw) return null;
+        const p = raw.slice(0, 10).split('-');
+        if (p.length !== 3) return null;
+        const y = parseInt(p[0], 10), mo = parseInt(p[1], 10), da = parseInt(p[2], 10);
+        if (!y || !mo || !da) return null;
+        const then = new Date(y, mo - 1, da);       // 本地 00:00
+        const now = new Date(); now.setHours(0, 0, 0, 0);
+        if (isNaN(then.getTime())) return null;
+        const diff = Math.round((now - then) / 86400000);
+        return Math.max(0, diff);
+    } catch (e) { return null; }
+}
+
 function fivePartWeeklyData() {
     const now = new Date();
     const wsDate = new Date(now); wsDate.setDate(now.getDate() - ((now.getDay() + 6) % 7));
@@ -11808,7 +12071,24 @@ function fivePartWeeklyData() {
             if (n.blocker) blockers.push(p.company + ' - ' + n.name + '：' + n.blocker);
         });
     });
-    return { doneTasks: doneTasks, pending: pending, carriedPlans: carriedPlans, blockers: blockers };
+    // 【v22.28】本周断点（type='breakpoint'）并入「卡点与求助」。
+    //   断点里「为什么停」通常就是真正的卡点，比让用户再抄一遍更省事。
+    //   只取本周、只取最近 5 条，避免把历史断点堆进周报。
+    const _wsD = new Date(); _wsD.setDate(_wsD.getDate() - ((_wsD.getDay() + 6) % 7));
+    const _wsStr = fmtLocal(_wsD);
+    const _bp = (appData.workLogs || [])
+        .filter(function(l) { return String(l.type || '') === 'breakpoint'
+                              && String(l.date || '') >= _wsStr; })
+        .sort(function(a, b) { return String(b.date || '').localeCompare(String(a.date || '')); })
+        .slice(0, 5);
+    _bp.forEach(function(l) {
+        const txt = String(l.content || '');
+        // 断点是「停在哪｜为什么停｜下次第一步」，周报卡点栏取中间那段最有信息量
+        const m = txt.match(/为什么停：([^｜]+)/);
+        blockers.push((m && m[1] && m[1] !== '—') ? m[1] : txt);
+    });
+    return { doneTasks: doneTasks, pending: pending, carriedPlans: carriedPlans,
+             blockers: blockers, breakpoints: _bp };
 }
 // 【v22.21】本周计划缓存：原 _allPlansForWeek 只有读取、从未被赋值，
 //   「本周完成/未完成原因/下周三件事」里来自看板的部分因此恒为空。
@@ -11870,6 +12150,40 @@ function generateReportContent(type, fieldName) {
     if (field.includes('下周') && (field.includes('三件事') || field.includes('重点') || field.includes('件事'))) {
         const p = fivePartWeeklyData().pending.slice(0, 3);
         return p.length ? p.map(function(t, i) { return (i + 1) + '. ' + t.title; }).join('\n') : '下周三件事待定。';
+    }
+    // 【v22.29】工时分布：按项目聚合本周 task_plans 的 seg_min。
+    //   口径说明：seg_min 是"这一段排了多少分钟"，done 与 planned 都计入——
+    //   反映的是"时间被什么占用了"，不是"做完了多少"。要区分可看完成数。
+    if (field.includes('工时') || field.includes('时间分布')) {
+        const NL = String.fromCharCode(10);
+        const plans = (window._allPlansForWeek || []);
+        const wsD = new Date(); wsD.setDate(wsD.getDate() - ((wsD.getDay() + 6) % 7));
+        const wsStr = fmtLocal(wsD);
+        const weD = new Date(wsD); weD.setDate(weD.getDate() + 6);
+        const weStr = fmtLocal(weD);
+        const byTitle = {};
+        let total = 0;
+        plans.forEach(function(p) {
+            const d = String(p.plan_date || '').slice(0, 10);
+            if (!d || d < wsStr || d > weStr) return;
+            const mn = parseInt(p.seg_min != null ? p.seg_min : (p.est_min || 0), 10) || 0;
+            if (!mn) return;
+            const k = String(p.title || '（无标题）');
+            byTitle[k] = (byTitle[k] || 0) + mn;
+            total += mn;
+        });
+        const keys = Object.keys(byTitle).sort(function(a, b) { return byTitle[b] - byTitle[a]; });
+        if (!keys.length) return '本周暂无排程数据（工时从日历 task_plans 反推）。';
+        const lines = keys.slice(0, 10).map(function(k) {
+            const mn = byTitle[k];
+            const pct = total ? Math.round(mn * 100 / total) : 0;
+            const h = Math.floor(mn / 60), m = mn % 60;
+            return '• ' + k + ' ' + (h ? (h + 'h') : '') + (m ? (m + 'm') : (h ? '' : '0m'))
+                 + '（' + pct + '%）';
+        });
+        const th = Math.floor(total / 60), tm = total % 60;
+        lines.push('合计 ' + (th ? (th + 'h') : '') + (tm ? (tm + 'm') : ''));
+        return lines.join(NL);
     }
     if (field.includes('卡点') || field.includes('求助')) {
         const d = fivePartWeeklyData();
