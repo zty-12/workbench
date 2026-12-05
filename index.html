@@ -824,7 +824,7 @@ v21.51-mobile-split  2026-10-10
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.31">
+    <meta name="app-version" content="22.33">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -1183,7 +1183,7 @@ tr.settlement-default { border-left:4px solid #adb5bd; }
 /* 【v22.19】收件箱周报速填：与报告模板编辑器共用字段/内容，样式与预览一致 */
 .ui22-week-quick { max-height:340px; overflow-y:auto; padding:4px 8px; background:#f8fafc; border:1px solid #e9ecef; border-radius:8px; }
 .ui22-week-quick .wk-title { font-weight:600; color:var(--primary); font-size:13px; margin:2px 0 1px; }
-.ui22-week-quick .wk-content { margin:0 0 6px 0; padding:3px 8px; min-height:24px; background:#fff; border:1px solid #e9ecef; border-radius:4px; font-size:12px; line-height:1.5; white-space:pre-wrap; overflow-wrap:break-word; word-break:break-word; }
+.ui22-week-quick .wk-content { margin:0 0 6px 0; padding:3px 0; min-height:24px; background:#fff; border:1px solid #e9ecef; border-radius:4px; font-size:12px; line-height:1.5; white-space:pre-wrap; overflow-wrap:break-word; word-break:break-word; }
 .ui22-week-quick .wk-content:focus { border-color:var(--primary); outline:none; }
 .ui22-week-quick .wk-content:empty::before { content:'点击此处输入内容…'; color:#adb5bd; font-style:italic; }
 .ui22-week-quick .wk-tip { font-size:11px; color:var(--text-secondary,#64748b); margin-top:4px; }
@@ -9164,7 +9164,9 @@ function renderSettlement(mc) {
         function inboxRowHtml(x) {
             const id = esc(String(x.id || ''));
             const projVal = String(x.source || 'inbox');
-            const projKind = projVal.indexOf('node:') === 0 ? 'node' : (projVal.indexOf('task:') === 0 ? 'task' : '');
+            const projKind = projVal.indexOf('node:') === 0 ? 'node'
+                           : (projVal.indexOf('task:') === 0 ? 'task'
+                           : (projVal.indexOf('proj:') === 0 ? 'proj' : ''));
             const bare = (projVal === 'inbox' || projVal === 'new') ? '' : (projKind ? projVal.slice(projKind.length + 1) : projVal);
             const selOpts = _deskProjectOptions(bare, projKind);
             // 【v22.28】四字段：来源 / 截止 / 硬节点 / 下一步。老数据没有这些字段，
@@ -9304,12 +9306,15 @@ function renderSettlement(mc) {
         // 【v22.10】从 source 解析项目名：source 形如 node:项目名 / task:项目名 / new / inbox / manual
         function _deskProjectOf(t) {
             const s = String(t && t.source || '');
-            const m = s.match(/^(node|task):(.*)$/);
+            // 【v22.32】新增 proj: 前缀：表示"项目级归属、不挂具体节点"。
+            //   有些事（如备案）并非每个项目都有、不值得建节点，
+            //   但仍需标明属于哪个项目。于是用 proj:可扬 - 环评 这种形式。
+            const m = s.match(/^(node|task|proj):(.*)$/);
             return m ? (m[2] || '') : '';
         }
         function _deskProjectKind(t) {
             const s = String(t && t.source || '');
-            const m = s.match(/^(node|task):/);
+            const m = s.match(/^(node|task|proj):/);
             return m ? m[1] : 'node';
         }
         // 【v22.11】关联项目下拉选项：工作台已有项目的任务节点（公司-模板-节点）+ 独立任务（task:），
