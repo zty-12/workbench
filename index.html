@@ -824,7 +824,7 @@ v21.51-mobile-split  2026-10-10
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.30">
+    <meta name="app-version" content="22.31">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -11278,6 +11278,7 @@ function renderWeeklyDraftBody() {
     //   另外用户正在 contenteditable 里打字时不重绘（会丢焦点与未落盘内容）。
     if (!window._weekPlansTried) {
         window._weekPlansTried = true;
+        // 【v22.31】首次进入用缓存即可；但「生成草稿」按钮会另行强制刷新
         ensureWeekPlans(function() {
             const act = document.activeElement;
             if (act && act.classList && act.classList.contains('wk-content')) return;
@@ -11337,19 +11338,28 @@ function generateFivePartWeekly() {
         window._reportType = 'weekly';
         renderReportTemplate(document.getElementById('mainContent'));
     }
-    const ct = weeklyDraftContents();
-    const fs = weeklyDraftFields();
-    // 【v22.20 #1】显式点“生成草稿”才允许覆盖手工内容，并清掉手工标记
-    unmarkReportFields('weekly', fs);
-    fs.forEach(function(f) { ct[f] = generateReportContent('weekly', f); });
-    window._weeklyDraft = weeklyDraftText();
-    saveData();
-    renderWeeklyDraftBody();
-    // 【v22.19】周报已合并到模板编辑器：生成后立刻刷新编辑器预览
-    if (document.getElementById('reportPreviewContent')) {
-        try { previewReportFromEditor(); } catch (e) { console.warn('周报预览刷新失败', e); }
-    }
-    showToast('✅ 周报草稿已按模板字段生成');
+    // 【v22.31 关键修复】先强制重拉本周 task_plans 再生成。
+    //   原实现直接用内存缓存，而缓存是上次进页面时拉的：
+    //   桌面勾的完成已写进云端，但网页这边还停在旧快照 →
+    //   「本周完成」显示"暂无"，与日历的"已完成 3"自相矛盾（用户实测）。
+    const _doGenerate = function() {
+        const ct = weeklyDraftContents();
+        const fs = weeklyDraftFields();
+        // 【v22.20 #1】显式点"生成草稿"才允许覆盖手工内容，并清掉手工标记
+        unmarkReportFields('weekly', fs);
+        fs.forEach(function(f) { ct[f] = generateReportContent('weekly', f); });
+        window._weeklyDraft = weeklyDraftText();
+        saveData();
+        renderWeeklyDraftBody();
+        // 【v22.19】周报已合并到模板编辑器：生成后立刻刷新编辑器预览
+        if (document.getElementById('reportPreviewContent')) {
+            try { previewReportFromEditor(); } catch (e) { console.warn('周报预览刷新失败', e); }
+        }
+        showToast('✅ 周报草稿已按模板字段生成');
+    };
+    if (!supabaseClient || !getSupabaseConfig()) { _doGenerate(); return window._weeklyDraft; }
+    showToast('⏳ 正在读取本周最新排程…');
+    ensureWeekPlans(function() { _doGenerate(); }, true);
     return window._weeklyDraft;
 }
 function exportWeeklyDraft() {
@@ -12110,8 +12120,14 @@ function fivePartWeeklyData() {
 }
 // 【v22.21】本周计划缓存：原 _allPlansForWeek 只有读取、从未被赋值，
 //   「本周完成/未完成原因/下周三件事」里来自看板的部分因此恒为空。
-function ensureWeekPlans(cb) {
-    if (window._allPlansForWeek && window._allPlansForWeek.length) { if (cb) cb(window._allPlansForWeek); return; }
+function ensureWeekPlans(cb, force) {
+    // 【v22.31】force=true 时跳过缓存强制重拉。
+    //   原实现只要缓存非空就直接用，而缓存只在首次进周报页拉一次。
+    //   用户在桌面勾完成 → 写入 task_plans，网页缓存仍是旧快照 →
+    //   日历显示「已完成 3」，周报却写「本周暂无完成任务」（用户实测）。
+    //   生成周报时必须强制重拉，才能读到最新的 done 行。
+    if (force) { window._allPlansForWeek = null; }
+    if (!force && window._allPlansForWeek && window._allPlansForWeek.length) { if (cb) cb(window._allPlansForWeek); return; }
     if (!supabaseClient || !getSupabaseConfig()) { window._allPlansForWeek = []; if (cb) cb([]); return; }
     const now = new Date();
     const wsDate = new Date(now); wsDate.setDate(now.getDate() - ((now.getDay() + 6) % 7));
