@@ -824,7 +824,7 @@ v21.51-mobile-split  2026-10-10
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.29">
+    <meta name="app-version" content="22.30">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -9275,6 +9275,12 @@ function renderSettlement(mc) {
                                 reason: p.reason, note: p.note || '',
                                 created_at: p.created_at, updated_at: p.updated_at
                             };
+                            // 【v22.30】带上桌面端标记的深度块/硬截止，否则网页端任何
+                            //   排程操作（转入、重排）都会把它们清掉——桌面设的"不可打断"
+                            //   和"优先占位"在网页操作一次后全部失效。
+                            if (p.isDeepBlock != null) row.isDeepBlock = !!p.isDeepBlock;
+                            if (p.isHardDeadline != null) row.isHardDeadline = !!p.isHardDeadline;
+                            if (p.dueDate) row.dueDate = p.dueDate;
                             if (cols.seg) row.seg_min = p.seg_min;
                             if (cols.src) row.source = p.source;
                             return row;
@@ -10045,7 +10051,11 @@ function renderSettlement(mc) {
                 const key = p.task_id || p.title;
                 if (!agg[key]) {
                     agg[key] = { title: p.title, score: p.score || 5, est_min: 0, task_id: p.task_id || null,
-                                 source: p.source || 'history', carry_from: p.plan_date };
+                                 source: p.source || 'history', carry_from: p.plan_date,
+                                 // 【v22.30】聚合时带上标记，否则重排后桌面设的深块/硬截止全丢
+                                 isDeepBlock: !!p.isDeepBlock,
+                                 isHardDeadline: !!p.isHardDeadline,
+                                 dueDate: p.dueDate || '' };
                 }
                 let seg = p.seg_min;
                 if (seg === undefined || seg === null || !seg) {
@@ -10063,6 +10073,10 @@ function renderSettlement(mc) {
                              carry_from: null,
                              // 【v22.28】下一步动作随插单带入（写入 task_plans.note/reason）
                              note: it.note || '', reason: it.reason || '',
+                             // 【v22.30】标记随插单进入队列
+                             isDeepBlock: !!it.isDeepBlock,
+                             isHardDeadline: !!it.isHardDeadline,
+                             dueDate: it.dueDate || '',
                              _anchor: it._anchor || _slotsInsertAnchor(cfg, tstr, now, est),
                              _isNew: true });
             });
@@ -10169,6 +10183,10 @@ function renderSettlement(mc) {
                         plan_date: fmtLocal(day), slot: cur, seq: seqCounters[cur],
                         status: 'planned', carry_from: item.carry_from,
                         reason: item.reason || null, note: item.note || '',   // 【v22.28】带入下一步
+                        // 【v22.30】重排时保留标记（从队列项继承）
+                        isDeepBlock: !!item.isDeepBlock,
+                        isHardDeadline: !!item.isHardDeadline,
+                        dueDate: item.dueDate || '',
                         source: item.source || 'manual',
                         created_at: stamp, updated_at: stamp
                     });
