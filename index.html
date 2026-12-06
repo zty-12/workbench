@@ -1,4 +1,17 @@
 <!DOCTYPE html>
+<!-- v22.34 2026-12-06
+     ★ 顶格根因修复 + 首页卡片调序。
+     【复盘】v22.33 改了周报正文 padding，但①部署时漏升 app-version（仓库仍 21.55，线上 22.33
+        是后补的），SW 缓存未可靠失效 → 部分用户仍看到旧页面；②只改了 padding 没抓到真正缩进源。
+     本次修正：
+     ① 顶格根因：周报正文用 white-space:pre-wrap，而草稿文本开头残留换行/空格 → 渲染出"空的首行"，
+        视觉上 bullet 被推到中间。reportContentToSafeHtml 增加 strip 首尾空白，从源头根除。
+     ② 周报编辑器/快照/移动端三处 .field-content padding 8px/4px → 0，并补 text-indent:0，
+        双保险确保 bullet 贴左。
+     ③ 首页卡片调序：mc.innerHTML 由 [今日待办 + 项目看板] 改为 [项目看板 + 今日待办]，
+        今日待办整块（card + focusHost + 列表 + 快速记录）移到项目看板之后。
+     版本戳：app-version 22.33 → 22.34，sw.js CACHE_NAME v77 → v78。
+     ------------------------------------------------------------ -->
 <!-- v22.25-safety 2026-12-01
      ★ 全面体检后的 4 项网页端修复（配合桌面端 v22.20 的 3 项）。
      ① 周报完成口径收紧：v22.21 为「避免整栏空白」放宽成「无 completedDate 就算完成」，
@@ -824,7 +837,7 @@ v21.51-mobile-split  2026-10-10
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.33">
+    <meta name="app-version" content="22.34">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -1603,7 +1616,7 @@ tr.settlement-default { border-left:4px solid #adb5bd; }
     /* 报告预览：撑满剩余高度，减少底部空白 */
     .report-preview-box { min-height:50vh; max-height:none; font-size:12px; padding:6px; overflow-x:auto; word-wrap:break-word; width:100%; max-width:100%; box-sizing:border-box; }
     .report-preview-box .field-title { font-size:12px; }
-    .report-preview-box .field-content { font-size:11px; padding:2px 4px; white-space:pre-wrap; word-wrap:break-word; word-break:break-word; overflow-x:auto; width:100%; max-width:100%; box-sizing:border-box; }
+    .report-preview-box .field-content { font-size:11px; padding:2px 0; white-space:pre-wrap; word-wrap:break-word; word-break:break-word; overflow-x:auto; width:100%; max-width:100%; box-sizing:border-box; }
     .report-preview-box .field-content span { display:block; word-break:break-word; overflow-wrap:break-word; max-width:100%; }
 
     /* ==================================================================
@@ -6290,7 +6303,7 @@ function renderHome(mc) {
             </div>
           `;
 
-        mc.innerHTML = `${_todayTodoCard}
+        mc.innerHTML = `
             <div class="card">
               <div class="card-header">
                 <h3>📌 项目看板</h3>
@@ -12525,6 +12538,9 @@ function renderReportTemplate(mc) {
                 });
                 let text = body.textContent || '';
                 text = text.replace(/\u00a0/g, ' ').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').replace(/\s+$/, '');
+                // 【v22.34】顶格修复：strip 首尾空白。此前草稿开头残留换行，配合 white-space:pre-wrap
+                // 会渲染出一个空的首行，视觉上像"没顶格"。trim 掉后首行 bullet 真正贴左边。
+                text = text.replace(/^\s+/, '').replace(/\s+$/, '');
                 return esc(text).replace(/\n/g, '<br>');
             } catch (e) {
                 return esc(s).replace(/\n/g, '<br>');
@@ -12686,7 +12702,7 @@ function previewReportFromEditor() {
                  data-manual="${manual ? '1' : '0'}"
                  oninput="onReportFieldInput(this)"
                  onblur="flushReportContentFlush()"
-                 style="margin:1px 0 4px 0;padding:2px 8px;min-height:22px;border-radius:4px;background:#fff;border:1px solid #e9ecef;font-size:12px;line-height:1.5;">
+                 style="margin:1px 0 4px 0;padding:2px 0;min-height:22px;border-radius:4px;background:#fff;border:1px solid #e9ecef;font-size:12px;line-height:1.5;text-indent:0;">
                 ${formattedContent || '点击输入内容...'}
             </div>
         `;
@@ -12823,7 +12839,7 @@ function viewReportDetail(id) {
     let contentHtml = item.fields.map(f => `
         <div style="margin-bottom:6px;">
             <div style="font-weight:600;color:var(--primary);font-size:13px;border-bottom:1px solid #e9ecef;padding-bottom:2px;">【${esc(f.name)}】</div>
-            <div style="padding:2px 8px;font-size:12px;line-height:1.5;background:#fafcff;border-radius:4px;border:1px solid #e9ecef;margin-top:2px;white-space:pre-wrap;">${reportContentToSafeHtml(f.content) || '（空）'}</div>
+            <div style="padding:2px 0;font-size:12px;line-height:1.5;background:#fafcff;border-radius:4px;border:1px solid #e9ecef;margin-top:2px;white-space:pre-wrap;">${reportContentToSafeHtml(f.content) || '（空）'}</div>
         </div>
     `).join('');
 
