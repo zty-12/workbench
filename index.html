@@ -1,4 +1,10 @@
 <!DOCTYPE html>
+<!-- v22.45 2026-12-07
+     - 趋势图：maintainAspectRatio:false + wrap 限宽居中，不再靠左留白、比例接近2:1
+     - 热力图：wrap flex:1 撑满卡片 + 格子调大，垂直居中
+     - 看板恢复列内滚动（card/kanbanGrid flex:1 + min-height:0，列 overflow-y:auto），页面不再被撑长
+     - 基于 v22.44
+-->
 <!-- v22.44 2026-12-07
      - PC端项目看板筛选栏拆两行：类型(全部/预审/环评/应急预案)一行，状态(全部/未开始/进行中/已完成)+搜索一行
      - 仅 HTML 结构 + CSS，筛选逻辑(setHF)不变；移动端 m-filter-bar 不受影响
@@ -901,7 +907,7 @@ v21.51-mobile-split  2026-10-10
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.44">
+    <meta name="app-version" content="22.45">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -1080,7 +1086,7 @@ body { background:var(--bg); display:flex; height:100vh; overflow:hidden; color:
 .progress-fill.high { background:var(--success); }
 
 .kanban-grid { display:flex; gap:14px; overflow-x:auto; padding-bottom:4px; align-items:stretch; }
-.kanban-col { flex:1; min-width:0; min-height:380px; background:#f8fafc; border-radius:var(--radius); padding:12px; border:1px solid var(--border); overflow-y:visible; display:flex; flex-direction:column; gap:8px; }
+.kanban-col { flex:1; min-width:0; min-height:380px; background:#f8fafc; border-radius:var(--radius); padding:12px; border:1px solid var(--border); overflow-y:auto; display:flex; flex-direction:column; gap:8px; }
 .kanban-col h4 { font-size:13px; text-align:center; padding-bottom:8px; font-weight:700; color:var(--primary); border-bottom:2px solid var(--border); flex-shrink:0; position:sticky; top:0; background:#f8fafc; z-index:1; }
 .kanban-card { background:#fff; border-radius:var(--radius-sm); padding:14px; border:1px solid var(--border); box-shadow:var(--shadow); font-size:13px; transition:all 0.2s; flex-shrink:0; }
 .kanban-card:hover { box-shadow:var(--shadow-md); transform:translateY(-1px); }
@@ -1303,21 +1309,21 @@ tr.settlement-default { border-left:4px solid #adb5bd; }
 .home-viz-grid .donut-wrap { position:relative; width:100%; max-width:clamp(120px,42cqw,220px); height:clamp(110px,38cqw,190px); margin:0 auto; }
 .home-viz-grid .donut-wrap canvas { max-width:100% !important; }
 .home-viz-grid .donut-center { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; font-size:clamp(20px,6cqw,30px); font-weight:700; color:var(--primary); pointer-events:none; }
-.home-viz-grid .trend-wrap { width:100%; height:clamp(110px,38cqw,190px); }
+.home-viz-grid .trend-wrap { width:100%; max-width:clamp(220px,62cqw,360px); height:clamp(110px,30cqw,180px); margin:0 auto; }
 .home-viz-grid .viz-foot { text-align:center; font-size:11px; color:var(--text-secondary); margin-top:6px; }
 .home-viz-grid .viz-legend { display:flex; gap:10px; justify-content:center; flex-wrap:wrap; font-size:11px; color:var(--text-secondary); margin-top:6px; }
 .home-viz-grid .viz-legend i { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:3px; vertical-align:middle; }
-.home-viz-grid .heat-wrap { display:flex; align-items:center; justify-content:center; min-height:120px; }
-.home-viz-grid .heat-grid { --hc:clamp(9px,2.4cqw,16px); display:grid; grid-template-rows:repeat(7,var(--hc)); grid-auto-flow:column; grid-auto-columns:var(--hc); gap:calc(var(--hc)*0.25); }
+.home-viz-grid .heat-wrap { flex:1 1 auto; display:flex; align-items:center; justify-content:center; min-height:120px; }
+.home-viz-grid .heat-grid { --hc:clamp(10px,2.6cqw,17px); display:grid; grid-template-rows:repeat(7,var(--hc)); grid-auto-flow:column; grid-auto-columns:var(--hc); gap:calc(var(--hc)*0.25); }
 .home-viz-grid .heat-cell { width:var(--hc,12px); height:var(--hc,12px); border-radius:2px; background:rgba(26,58,92,0.08); }
 
 .home-body-grid { display:grid; grid-template-columns:minmax(0,1.9fr) minmax(0,1fr); gap:14px; align-items:stretch; min-height:clamp(340px,49vh,620px); width:100%; }
-.home-body-grid > .home-col-kanban { grid-column:1; grid-row:1; min-width:0; display:flex; flex-direction:column; min-height:auto; }
-.home-body-grid > .home-col-todo { grid-column:2; grid-row:1; min-width:0; display:flex; flex-direction:column; min-height:auto; }
-.home-body-grid .card { margin-bottom:0; min-width:0; flex:0 0 auto; min-height:auto; display:flex; flex-direction:column; }
+.home-body-grid > .home-col-kanban { grid-column:1; grid-row:1; min-width:0; display:flex; flex-direction:column; min-height:0; }
+.home-body-grid > .home-col-todo { grid-column:2; grid-row:1; min-width:0; display:flex; flex-direction:column; min-height:0; }
+.home-body-grid .card { margin-bottom:0; min-width:0; flex:1 1 auto; min-height:0; display:flex; flex-direction:column; }
 .home-body-grid .home-col-todo .card { flex:1 1 auto; min-height:0; }
 .home-body-grid .card > .card-header { flex:0 0 auto; }
-.home-body-grid #kanbanGrid { flex:0 0 auto; min-height:auto; max-height:none; overflow-y:visible; }
+.home-body-grid #kanbanGrid { flex:1 1 auto; min-height:0; max-height:none; overflow-y:auto; }
 .home-body-grid .home-col-todo #focusHost { flex:0 0 auto; }
 .home-body-grid .home-col-todo .todo-list-wrap { flex:1 1 auto; min-height:0; overflow-y:auto; }
 .home-body-grid .home-col-todo .todo-quickbar { flex:0 0 auto; }
@@ -7077,7 +7083,7 @@ function toggleTaskComplete(tid, el) {
                 ctx3._c = new Chart(ctx3, { type: 'line',
                     data: { labels: labels, datasets: [{ data: vals, borderColor: '#3b6df0',
                         backgroundColor: 'rgba(59,109,240,0.12)', fill: true, tension: 0.35, pointRadius: 2 }] },
-                    options: { responsive: true, maintainAspectRatio: true,
+                    options: { responsive: true, maintainAspectRatio: false,
                         scales: { y: { beginAtZero: true, ticks: { stepSize: 1, precision: 0 } } },
                         plugins: { legend: { display: false } } } });
             }
