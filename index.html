@@ -1,4 +1,62 @@
 <!DOCTYPE html>
+<!-- v22.44 2026-12-07
+     - PC端项目看板筛选栏拆两行：类型(全部/预审/环评/应急预案)一行，状态(全部/未开始/进行中/已完成)+搜索一行
+     - 仅 HTML 结构 + CSS，筛选逻辑(setHF)不变；移动端 m-filter-bar 不受影响
+     - 基于 v22.43
+-->
+<!-- v22.43 2026-12-07
+     - 看板列高随内容自然撑开（去掉 min-height:0 + flex:1 锁高），已完成列多卡片完整显示
+     - 两列等高用 grid stretch + 列 min-height:auto 实现
+     - 基于 v22.42（通栏 + cqw 等比缩放）
+-->
+<!-- v22.42 2026-12-07
+     - 响应式自适应：三区块去 max-width 限宽恢复通栏（全屏与其他页面匹配）
+     - 数据卡用容器查询 cqw，图表随卡片宽度等比缩放（任何显示比例观感一致）
+     - 看板取消内部滚动，内容自然撑开，已完成列多卡片完整显示
+     - 基于 v22.41
+-->
+<!-- v22.41 2026-12-07
+     - 修正限宽居中：加 width:100% 否则 flex column 下 margin:auto 会让区块收缩到内容宽度
+     - 看板列 min-height 320->380，完整容纳卡片含底部按钮
+     - 基于 v22.40
+-->
+<!-- v22.40 2026-12-07
+     - 欢迎条/数据卡/看板待办三区块统一 max-width:1440px 居中：超宽屏不再过宽、也不再右侧空
+     - 修复看板卡片被裁：.kanban-col 需 >= 卡片高度，给列足够 min-height（不再被 flex 压扁）
+     - 基于 v22.39，仅 CSS
+-->
+<!-- v22.39 2026-12-07
+     - 数据卡去掉 max-width:1600px，恢复通栏，超宽全屏右侧不再空
+     - 矮窗口紧凑模式：进一步压缩上方数据卡，看板改 min-height 自然撑开，卡片内容不再被裁
+     - 基于 v22.38，仅 CSS；配色/同步/排程/其他页面不动
+-->
+<!-- v22.38 2026-12-07
+     - 首页4个数据卡：图表放大、卡片限宽居中，比例贴近效果图（配色未改）
+     - 矮窗口(高<=820px)紧凑模式：一屏放下欢迎条/数据卡/看板待办，避免内容被裁
+     - 基于 v22.37 两列等高成果，不改同步/排程/其他页面
+-->
+<!-- v22.37 2026-12-07
+     ★ 首页看板/待办两列高度均衡（只改高度分配，配色不动）。
+     【复盘】v22.36 两列 align-items:start 且各自按内容高度 → 看板项目一多就比待办高，
+        右侧待办下方空一大片；内容少时两列都矮，页面底部也空。
+     本次：① grid 改 align-items:stretch + min-height:clamp(360px,52vh,620px)，两列等高并填满视口下部；
+        ② 看板区 flex:1 + min-height:0 + overflow-y:auto，移除 JS 写死的 45vh —— 项目再多也只在
+           卡片内滚动，不再把整行撑高，右侧待办始终等高；
+        ③ 待办列表 flex:1 内部滚动、底部快捷栏 flex-shrink:0 贴底；
+        ④ ≤1100px 单列时恢复自然高度（min-height:0 + 各自 max-height），不影响移动端。
+     版本戳：app-version 22.36 → 22.37（本次仅本地预览，暂不发布）。
+     ------------------------------------------------------------ -->
+<!-- v22.36 2026-12-07
+     ★ 首页布局按「F数据可视化」效果图重排（只改布局，不改配色）。
+     ① 新增顶部欢迎条 + 4 个统计卡（待完成 / 今日推进 / 本周完成 / 逾期）。
+     ② 新增 4 个数据可视化卡：任务完成率环形 / 项目状态分布环形 / 近 7 天完成趋势 / 任务热力（近 12 周）。
+     ③ 项目看板与今日待办改为左右并排（左看板 1.9fr、右待办 1fr）；移动端仍为待办在上单列堆叠。
+     ④ 所有新增样式沿用现有主题变量（--primary/#1a3a5c、--success、--warning、--danger、
+        --card、--border、--text、--text-secondary、--primary-bg-light、--radius、--shadow）；
+        图表色沿用现有色板 #f59e0b/#3b6df0/#10b981，热力图用主色 rgba 透明梯度，未引入新配色。
+     ⑤ 统计口径：完成任务日期取 completedDate，缺失时回退 planDate/dueDate（与 v22.25 收紧口径一致）。
+     版本戳：app-version 22.35 → 22.36（本次仅本地预览，暂不发布）。
+     ------------------------------------------------------------ -->
 <!-- v22.35 2026-12-06
      ★ 首页卡片顺序再调整：今日待办在上、项目看板在下。
      【复盘】v22.34 把顺序改成 [项目看板 + 今日待办]，用户实测要的是反过来——今日待办优先展示。
@@ -843,7 +901,7 @@ v21.51-mobile-split  2026-10-10
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.35">
+    <meta name="app-version" content="22.44">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -1022,7 +1080,7 @@ body { background:var(--bg); display:flex; height:100vh; overflow:hidden; color:
 .progress-fill.high { background:var(--success); }
 
 .kanban-grid { display:flex; gap:14px; overflow-x:auto; padding-bottom:4px; align-items:stretch; }
-.kanban-col { flex:1; min-width:280px; background:#f8fafc; border-radius:var(--radius); padding:12px; border:1px solid var(--border); overflow-y:auto; display:flex; flex-direction:column; gap:8px; }
+.kanban-col { flex:1; min-width:0; min-height:380px; background:#f8fafc; border-radius:var(--radius); padding:12px; border:1px solid var(--border); overflow-y:visible; display:flex; flex-direction:column; gap:8px; }
 .kanban-col h4 { font-size:13px; text-align:center; padding-bottom:8px; font-weight:700; color:var(--primary); border-bottom:2px solid var(--border); flex-shrink:0; position:sticky; top:0; background:#f8fafc; z-index:1; }
 .kanban-card { background:#fff; border-radius:var(--radius-sm); padding:14px; border:1px solid var(--border); box-shadow:var(--shadow); font-size:13px; transition:all 0.2s; flex-shrink:0; }
 .kanban-card:hover { box-shadow:var(--shadow-md); transform:translateY(-1px); }
@@ -1037,7 +1095,8 @@ body { background:var(--bg); display:flex; height:100vh; overflow:hidden; color:
 .node-status-btn.status-pending { background:var(--warning-light); border-color:#fdba74; color:#c2410c; }
 .node-status-btn.status-progress { background:var(--primary-bg-light); border-color:#a5b4fc; color:var(--primary-light); }
 .node-status-btn.status-done { background:var(--success-light); border-color:#6ee7b7; color:#0d8840; }
-.filter-pills { display:flex; gap:4px; flex-wrap:wrap; }
+.filter-pills { display:flex; flex-direction:column; gap:8px; }
+.filter-pill-row { display:flex; gap:4px; flex-wrap:wrap; align-items:center; }
 .filter-pills span { display:inline-flex; align-items:center; justify-content:center; height:32px; padding:0 14px; border-radius:30px; cursor:pointer; font-size:12px; background:#f1f5f9; color:#475569; border:1px solid transparent; transition:all 0.2s; box-sizing:border-box; }
 .filter-pills span:hover { background:#e2e8f0; }
 .filter-pills span.active { background:var(--primary); color:#fff; border-color:var(--primary); box-shadow:0 2px 8px rgba(26,58,92,0.20); }
@@ -1227,6 +1286,89 @@ tr.settlement-default { border-left:4px solid #adb5bd; }
 .hamburger { display:none; position:fixed; top:10px; left:10px; z-index:9999; font-size:28px; background:var(--primary); color:white; border:none; border-radius:8px; padding:4px 12px; cursor:pointer; box-shadow:0 2px 8px rgba(0,0,0,0.2); }
 .chart-row { display:flex; gap:14px; flex-wrap:wrap; }
 .chart-row .card { flex:1; min-width:0; }
+
+/* ===== v22.36 首页数据可视化布局（配色全部沿用现有主题变量） ===== */
+.home-hero { display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap; padding:16px 20px; width:100%; margin:0 0 14px; background:var(--card); border:1px solid var(--border); border-left:4px solid var(--primary); border-radius:var(--radius); box-shadow:var(--shadow); }
+.home-hero .hero-greet .hero-title { font-size:21px; font-weight:700; color:var(--primary); line-height:1.3; }
+.home-hero .hero-greet .hero-sub { font-size:12px; color:var(--text-secondary); margin-top:4px; }
+.home-hero .hero-stats { display:flex; gap:10px; flex-wrap:wrap; }
+.home-hero .hero-stat { position:relative; min-width:86px; padding:8px 14px 9px; text-align:center; background:var(--card); border:1px solid var(--border); border-radius:var(--radius-sm); overflow:hidden; }
+.home-hero .hero-stat .hs-bar { position:absolute; top:0; left:0; height:3px; background:var(--primary); }
+.home-hero .hero-stat .hs-num { display:block; font-size:20px; font-weight:700; color:var(--primary); line-height:1.2; }
+.home-hero .hero-stat .hs-label { display:block; font-size:11px; color:var(--text-secondary); margin-top:1px; }
+
+.home-viz-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:14px; width:100%; margin:0 0 14px; }
+.home-viz-grid .viz-card { min-width:0; padding:12px 14px; min-height:196px; display:flex; flex-direction:column; align-items:stretch; container-type:inline-size; }
+.home-viz-grid .viz-h { font-size:13px; font-weight:700; color:var(--primary); margin:0 0 6px; }
+.home-viz-grid .donut-wrap { position:relative; width:100%; max-width:clamp(120px,42cqw,220px); height:clamp(110px,38cqw,190px); margin:0 auto; }
+.home-viz-grid .donut-wrap canvas { max-width:100% !important; }
+.home-viz-grid .donut-center { position:absolute; inset:0; display:flex; align-items:center; justify-content:center; font-size:clamp(20px,6cqw,30px); font-weight:700; color:var(--primary); pointer-events:none; }
+.home-viz-grid .trend-wrap { width:100%; height:clamp(110px,38cqw,190px); }
+.home-viz-grid .viz-foot { text-align:center; font-size:11px; color:var(--text-secondary); margin-top:6px; }
+.home-viz-grid .viz-legend { display:flex; gap:10px; justify-content:center; flex-wrap:wrap; font-size:11px; color:var(--text-secondary); margin-top:6px; }
+.home-viz-grid .viz-legend i { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:3px; vertical-align:middle; }
+.home-viz-grid .heat-wrap { display:flex; align-items:center; justify-content:center; min-height:120px; }
+.home-viz-grid .heat-grid { --hc:clamp(9px,2.4cqw,16px); display:grid; grid-template-rows:repeat(7,var(--hc)); grid-auto-flow:column; grid-auto-columns:var(--hc); gap:calc(var(--hc)*0.25); }
+.home-viz-grid .heat-cell { width:var(--hc,12px); height:var(--hc,12px); border-radius:2px; background:rgba(26,58,92,0.08); }
+
+.home-body-grid { display:grid; grid-template-columns:minmax(0,1.9fr) minmax(0,1fr); gap:14px; align-items:stretch; min-height:clamp(340px,49vh,620px); width:100%; }
+.home-body-grid > .home-col-kanban { grid-column:1; grid-row:1; min-width:0; display:flex; flex-direction:column; min-height:auto; }
+.home-body-grid > .home-col-todo { grid-column:2; grid-row:1; min-width:0; display:flex; flex-direction:column; min-height:auto; }
+.home-body-grid .card { margin-bottom:0; min-width:0; flex:0 0 auto; min-height:auto; display:flex; flex-direction:column; }
+.home-body-grid .home-col-todo .card { flex:1 1 auto; min-height:0; }
+.home-body-grid .card > .card-header { flex:0 0 auto; }
+.home-body-grid #kanbanGrid { flex:0 0 auto; min-height:auto; max-height:none; overflow-y:visible; }
+.home-body-grid .home-col-todo #focusHost { flex:0 0 auto; }
+.home-body-grid .home-col-todo .todo-list-wrap { flex:1 1 auto; min-height:0; overflow-y:auto; }
+.home-body-grid .home-col-todo .todo-quickbar { flex:0 0 auto; }
+
+@media (max-width:1100px) {
+    .home-viz-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
+    .home-body-grid { grid-template-columns:minmax(0,1fr); min-height:0; }
+    .home-body-grid > .home-col-kanban { grid-column:1; grid-row:2; }
+    .home-body-grid > .home-col-todo { grid-column:1; grid-row:1; }
+    .home-body-grid .card { flex:0 0 auto; }
+    .home-body-grid #kanbanGrid { flex:0 0 auto; max-height:52vh; }
+    .home-body-grid .home-col-todo .todo-list-wrap { flex:0 0 auto; max-height:200px; }
+}
+@media (max-width:768px) {
+    .home-hero { padding:12px 14px; gap:10px; }
+    .home-hero .hero-greet .hero-title { font-size:18px; }
+    .home-hero .hero-stats { width:100%; display:grid; grid-template-columns:repeat(2,1fr); gap:8px; }
+    .home-hero .hero-stat { min-width:0; padding:6px 8px 7px; }
+    .home-hero .hero-stat .hs-num { font-size:17px; }
+    .home-viz-grid { gap:10px; }
+    .home-viz-grid .viz-card { padding:10px; }
+    .home-viz-grid .viz-h { font-size:12px; }
+    .home-viz-grid .donut-wrap { max-width:124px; height:104px; }
+    .home-viz-grid .trend-wrap { height:104px; }
+    .home-viz-grid .heat-wrap { min-height:96px; }
+    .home-viz-grid .heat-grid { grid-template-rows:repeat(7,10px); grid-auto-columns:10px; gap:2px; }
+    .home-viz-grid .heat-cell { width:10px; height:10px; }
+    .home-body-grid { gap:10px; }
+}
+
+/* ===== v22.38 矮窗口紧凑模式：非全屏时首页一屏放下，不再裁切 ===== */
+@media (min-width:1101px) and (max-height:820px) {
+    .main-content { padding:10px 16px 12px; gap:10px; }
+    .home-hero { padding:9px 14px; margin-bottom:0; }
+    .home-hero .hero-greet .hero-title { font-size:18px; }
+    .home-hero .hero-greet .hero-sub { margin-top:2px; }
+    .home-hero .hero-stat { padding:5px 10px 6px; }
+    .home-hero .hero-stat .hs-num { font-size:17px; }
+    .home-viz-grid { gap:10px; margin-bottom:0; }
+    .home-viz-grid .viz-card { padding:8px 12px; min-height:156px; }
+    .home-viz-grid .viz-h { font-size:12px; margin-bottom:4px; }
+    .home-viz-grid .donut-wrap { max-width:116px; height:102px; }
+    .home-viz-grid .donut-center { font-size:19px; }
+    .home-viz-grid .trend-wrap { height:102px; }
+    .home-viz-grid .heat-wrap { min-height:92px; }
+    .home-viz-grid .heat-grid { grid-template-rows:repeat(7,10px); grid-auto-columns:10px; gap:2px; }
+    .home-viz-grid .heat-cell { width:10px; height:10px; }
+    .home-body-grid { min-height:clamp(420px,58vh,560px); }
+    .kanban-col { min-height:380px; }
+}
+
 .node-editor { display:flex; flex-wrap:wrap; gap:5px; padding:8px; background:#f8f9fa; border-radius:8px; min-height:40px; border:2px dashed #dde2e8; }
 .node-editor .node-tag { background:white; padding:3px 10px; border-radius:20px; border:1px solid #dde2e8; display:flex; align-items:center; gap:5px; font-size:12px; cursor:grab; }
 .node-editor .node-tag .remove-node { color:#dc3545; cursor:pointer; font-weight:700; }
@@ -6292,37 +6434,83 @@ function renderHome(mc) {
             </div>
           ` : `
             <div class="filter-pills">
-              <span class="${ft==='all'?'active':''}" onclick="setHF('type','all')">全部</span>
-              ${appData.templates.map(t => `<span class="${ft===t.id?'active':''}" onclick="setHF('type','${t.id}')">${esc(t.name)}</span>`).join('')}
-              <span style="margin-left:8px;">|</span>
-              <span class="${fs==='all'?'active':''}" onclick="setHF('status','all')">全部</span>
-              <span class="${fs==='pending'?'active':''}" onclick="setHF('status','pending')">未开始</span>
-              <span class="${fs==='progress'?'active':''}" onclick="setHF('status','progress')">进行中</span>
-              <span class="${fs==='done'?'active':''}" onclick="setHF('status','done')">已完成</span>
-<span style="display:inline-flex;align-items:center;gap:4px;margin-left:8px;">
-    <input id="companySearch" placeholder="🔍 搜索公司..." value="${esc(compKeyword)}" 
-           onkeydown="if(event.key==='Enter'){ window._hcomp=this.value; renderHome(document.getElementById('mainContent')); }" 
-           style="padding:4px 12px;border-radius:30px;border:1px solid #e2e8f0;font-size:12px;width:140px;">
-    <button class="btn btn-xs btn-primary" onclick="window._hcomp=document.getElementById('companySearch').value; renderHome(document.getElementById('mainContent'));" style="padding:2px 10px;font-size:12px;">搜索</button>
-    <button class="btn btn-xs btn-ghost" onclick="window._hcomp=''; document.getElementById('companySearch').value=''; renderHome(document.getElementById('mainContent'));" style="padding:2px 8px;font-size:14px;line-height:1;">✕</button>
-</span>
+              <div class="filter-pill-row">
+                <span class="${ft==='all'?'active':''}" onclick="setHF('type','all')">全部</span>
+                ${appData.templates.map(t => `<span class="${ft===t.id?'active':''}" onclick="setHF('type','${t.id}')">${esc(t.name)}</span>`).join('')}
+              </div>
+              <div class="filter-pill-row">
+                <span class="${fs==='all'?'active':''}" onclick="setHF('status','all')">全部</span>
+                <span class="${fs==='pending'?'active':''}" onclick="setHF('status','pending')">未开始</span>
+                <span class="${fs==='progress'?'active':''}" onclick="setHF('status','progress')">进行中</span>
+                <span class="${fs==='done'?'active':''}" onclick="setHF('status','done')">已完成</span>
+                <span style="display:inline-flex;align-items:center;gap:4px;margin-left:8px;">
+                  <input id="companySearch" placeholder="🔍 搜索公司..." value="${esc(compKeyword)}"
+                         onkeydown="if(event.key==='Enter'){ window._hcomp=this.value; renderHome(document.getElementById('mainContent')); }"
+                         style="padding:4px 12px;border-radius:30px;border:1px solid #e2e8f0;font-size:12px;width:140px;">
+                  <button class="btn btn-xs btn-primary" onclick="window._hcomp=document.getElementById('companySearch').value; renderHome(document.getElementById('mainContent'));" style="padding:2px 10px;font-size:12px;">搜索</button>
+                  <button class="btn btn-xs btn-ghost" onclick="window._hcomp=''; document.getElementById('companySearch').value=''; renderHome(document.getElementById('mainContent'));" style="padding:2px 8px;font-size:14px;line-height:1;">✕</button>
+                </span>
+              </div>
             </div>
           `;
 
+        const _S = wbHomeCalc();
         mc.innerHTML = `
+            <div class="home-hero">
+              <div class="hero-greet">
+                <div class="hero-title">早上好 👋</div>
+                <div class="hero-sub">${_S.dateStr} · 今天 ${_S.pending} 项待推进 · 本周完成 ${_S.weekDone} 项</div>
+              </div>
+              <div class="hero-stats">
+                <div class="hero-stat"><span class="hs-bar" style="width:100%;"></span><span class="hs-num">${_S.pending}</span><span class="hs-label">待完成</span></div>
+                <div class="hero-stat"><span class="hs-bar" style="width:${Math.min(100,_S.focus*33)}%;"></span><span class="hs-num">${_S.focus}</span><span class="hs-label">今日推进</span></div>
+                <div class="hero-stat"><span class="hs-bar" style="width:${_S.denom?Math.round(_S.weekDone/_S.denom*100):0}%;"></span><span class="hs-num">${_S.weekDone}</span><span class="hs-label">本周完成</span></div>
+                <div class="hero-stat"><span class="hs-bar" style="width:${_S.pending?Math.round(_S.overdue/_S.pending*100):0}%;"></span><span class="hs-num">${_S.overdue}</span><span class="hs-label">逾期</span></div>
+              </div>
+            </div>
+
+            <div class="home-viz-grid">
+              <div class="card viz-card">
+                <h4 class="viz-h">🎯 任务完成率</h4>
+                <div class="donut-wrap"><canvas id="chartRate"></canvas><div class="donut-center" id="rateCenter">0%</div></div>
+                <div class="viz-foot" id="rateFoot">本周 0/0 已完成</div>
+              </div>
+              <div class="card viz-card">
+                <h4 class="viz-h">📊 项目状态分布</h4>
+                <div class="donut-wrap"><canvas id="chartPie"></canvas><div class="donut-center" id="pieCenter">${active.length}</div></div>
+                <div class="viz-legend">
+                  <span><i style="background:#f59e0b;"></i>未开始 ${pen.length}</span>
+                  <span><i style="background:#3b6df0;"></i>进行中 ${prog.length}</span>
+                  <span><i style="background:#10b981;"></i>已完成 ${done.length}</span>
+                </div>
+              </div>
+              <div class="card viz-card">
+                <h4 class="viz-h">📈 近 7 天完成趋势</h4>
+                <div class="trend-wrap"><canvas id="chartTrend"></canvas></div>
+                <div class="viz-foot" id="trendFoot">日均完成 0 项</div>
+              </div>
+              <div class="card viz-card">
+                <h4 class="viz-h">🔥 任务热力（近 12 周）</h4>
+                <div class="heat-wrap"><div class="heat-grid" id="heatGrid"></div></div>
+                <div class="viz-foot">颜色越深，当日完成任务越多</div>
+              </div>
+            </div>
+
+            <div class="home-body-grid">
+            <div class="home-col-todo">
             <div class="card">
               <div class="card-header"><h3>📝 今日待办</h3>
                 <span class="tag" id="focusBadge"></span></div>
-              <!-- v22.28 今日推进 1–3 件：原列表是所有未完成任务，没有"今天做哪几件"的概念。
-                   选中后置顶并加 ★，最多 3 条；按硬截止→关键路径→客户权重→先来后到选。 -->
               <div id="focusHost" style="margin-bottom:8px;"></div>
-              <div style="max-height:200px;overflow-y:auto;">${tasks.map(t => `<div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid #f1f5f9;"><input type="checkbox" ${t.completed?'checked':''} onchange="toggleTask('${t.id}',this.checked)"><span style="flex:1;">${esc(t.title)}</span><span style="font-size:10px;color:#94a3b8;">${t.dueDate||''}</span><button class="btn btn-xs" onclick="toggleTodayFocus(&quot;${t.id}&quot;)" title="加入/移出今日推进">${loadTodayFocus().ids.indexOf(String(t.id))>=0?'★':'☆'}</button><button class="btn btn-xs btn-ghost" onclick="editTask('${t.id}')">✎</button><button class="btn btn-xs btn-ghost" onclick="deleteTask('${t.id}')">✕</button></div>`).join('') || '<div class="empty-state">暂无待办</div>'}</div>
-              <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;align-items:center;">
+              <div class="todo-list-wrap">${tasks.map(t => `<div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid #f1f5f9;"><input type="checkbox" ${t.completed?'checked':''} onchange="toggleTask('${t.id}',this.checked)"><span style="flex:1;">${esc(t.title)}</span><span style="font-size:10px;color:#94a3b8;">${t.dueDate||''}</span><button class="btn btn-xs" onclick="toggleTodayFocus(&quot;${t.id}&quot;)" title="加入/移出今日推进">${loadTodayFocus().ids.indexOf(String(t.id))>=0?'★':'☆'}</button><button class="btn btn-xs btn-ghost" onclick="editTask('${t.id}')">✎</button><button class="btn btn-xs btn-ghost" onclick="deleteTask('${t.id}')">✕</button></div>`).join('') || '<div class="empty-state">暂无待办</div>'}</div>
+              <div class="todo-quickbar" style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;align-items:center;">
                 <select id="todoProj" style="padding:6px 12px;border-radius:30px;border:1px solid #e2e8f0;font-size:13px;background:#fff;"><option value="">通用</option>${active.map(p => `<option value="${p.id}">${esc(p.company)}-${esc(getTplName(p.templateId))}</option>`).join('')}</select>
                 <input id="quickLog" placeholder="记录工作日志（不生成待办）" onkeydown="if(event.key==='Enter')quickLog()" style="flex:1;padding:6px 12px;border-radius:30px;border:1px solid #e2e8f0;font-size:13px;">
                 <button class="btn btn-primary" onclick="quickLog()">记录</button>
               </div>
             </div>
+            </div><!-- /home-col-todo -->
+            <div class="home-col-kanban">
             <div class="card">
               <div class="card-header">
                 <h3>📌 项目看板</h3>
@@ -6378,11 +6566,8 @@ function renderHome(mc) {
               </div>
               `}
             </div>
-            <div class="chart-row">
-              <div class="card"><h4 style="text-align:center;color:var(--primary);font-size:14px;">📊 状态分布</h4><canvas id="chartPie" style="max-height:160px;width:100%;"></canvas></div>
-              <div class="card"><h4 style="text-align:center;color:var(--primary);font-size:14px;">📈 完成情况</h4><canvas id="chartBar" style="max-height:160px;width:100%;"></canvas></div>
-              <div class="card"><h4 style="text-align:center;color:var(--primary);font-size:14px;">📉 月度趋势</h4><canvas id="chartLine" style="max-height:160px;width:100%;"></canvas></div>
-            </div>
+            </div><!-- /home-col-kanban -->
+            </div><!-- /home-body-grid -->
           `;
         
         // 【v22.28】渲染今日推进区（1–3 件）
@@ -6397,7 +6582,8 @@ function renderHome(mc) {
         
         const kanban = document.getElementById('kanbanGrid');
         if (kanban && !_isMobile) { 
-            kanban.style.maxHeight = '45vh';
+            // v22.37：高度由 CSS flex 控制（两列等高填满），不再写死 45vh
+            kanban.style.maxHeight = '';
             kanban.style.overflowY = 'auto'; 
             const saved = scrollPositions['kanbanGrid']; 
             requestAnimationFrame(() => {
@@ -6821,38 +7007,100 @@ function toggleTaskComplete(tid, el) {
             else window._hfs = v;
             renderHome(document.getElementById('mainContent')); }
 
+        // 【v22.36】首页统计口径：完成日期取 completedDate，缺失回退 planDate/dueDate（与 v22.25 一致）
+        function wbHomeCalc() {
+            const now = new Date();
+            const todayISO = fmtLocal(now);
+            const wd = now.getDay();
+            const monday = new Date(now); monday.setDate(now.getDate() - (wd === 0 ? 6 : wd - 1)); monday.setHours(0,0,0,0);
+            const sunday = new Date(monday); sunday.setDate(sunday.getDate() + 6); sunday.setHours(23,59,59,999);
+            const all = appData.tasks || [];
+            const cdOf = function(t) {
+                if (!t.completed) return null;
+                if (t.completedDate) return String(t.completedDate).slice(0,10);
+                if (t.planDate) return String(t.planDate).slice(0,10);
+                if (t.dueDate) return String(t.dueDate).slice(0,10);
+                return null;
+            };
+            const inWeek = function(ds) { if (!ds) return false; const dt = new Date(ds + 'T00:00:00'); return dt >= monday && dt <= sunday; };
+            const pendingTasks = all.filter(function(t){ return !t.completed; });
+            const weekDone = all.filter(function(t){ const c = cdOf(t); return c && inWeek(c); }).length;
+            const overdue = pendingTasks.filter(function(t){ return t.dueDate && t.dueDate < todayISO; }).length;
+            const focusIds = (typeof loadTodayFocus === 'function') ? loadTodayFocus().ids : [];
+            const focus = focusIds.filter(function(id){ return pendingTasks.some(function(t){ return String(t.id) === String(id); }); }).length;
+            const weekDuePending = pendingTasks.filter(function(t){ return t.dueDate && inWeek(t.dueDate); }).length;
+            const denom = weekDone + weekDuePending + overdue;
+            const rate = denom > 0 ? Math.round(weekDone / denom * 100) : 0;
+            const wkName = ['星期日','星期一','星期二','星期三','星期四','星期五','星期六'][now.getDay()];
+            return { pending: pendingTasks.length, focus: focus, weekDone: weekDone, overdue: overdue,
+                     denom: denom, rate: rate, all: all, cdOf: cdOf,
+                     dateStr: todayISO + ' ' + wkName };
+        }
+
         function renderCharts(pe, pr, d, active) {
+            const S = wbHomeCalc();
+            const all = S.all;
+            // ① 任务完成率环形
+            const cr = document.getElementById('chartRate');
+            if (cr) {
+                if (cr._c) cr._c.destroy();
+                cr._c = new Chart(cr, { type: 'doughnut',
+                    data: { datasets: [{ data: [S.rate, 100 - S.rate], backgroundColor: ['#3b6df0', '#e8edf5'], borderWidth: 0 }] },
+                    options: { cutout: '80%', responsive: true, maintainAspectRatio: true,
+                        plugins: { legend: { display: false }, tooltip: { enabled: false } } } });
+            }
+            const rc = document.getElementById('rateCenter'); if (rc) rc.textContent = S.rate + '%';
+            const rf = document.getElementById('rateFoot'); if (rf) rf.textContent = '本周 ' + S.weekDone + '/' + S.denom + ' 已完成';
+            // ② 项目状态分布（沿用原色板）
             const ctx1 = document.getElementById('chartPie');
-            if (ctx1) { if (ctx1._c) ctx1._c.destroy();
+            if (ctx1) {
+                if (ctx1._c) ctx1._c.destroy();
                 ctx1._c = new Chart(ctx1, { type: 'doughnut', data: { labels: ['未开始', '进行中', '已完成'],
-                        datasets: [{ data: [pe, pr, d], backgroundColor: ['#f59e0b', '#3b6df0', '#10b981'] }] },
-                    options: { responsive: true, maintainAspectRatio: true, plugins: { legend: { display: false } } } }); }
-            const ctx2 = document.getElementById('chartBar');
-            if (ctx2) { if (ctx2._c) ctx2._c.destroy(); const now = new Date();
-                // 【v21.32】周起始日与 getWeekLabel 统一为周一（day===0 ? 6 : day-1）
-                const _wDay = now.getDay(); const _wMon = new Date(now); _wMon.setDate(now.getDate() - (_wDay === 0 ? 6 : _wDay - 1));
-                const _wSun = new Date(_wMon); _wSun.setDate(_wMon.getDate() + 6);
-                const ws = _wMon; const ms = new Date(now.getFullYear(), now.getMonth(), 1),
-                    ys = new Date(now.getFullYear(), 0, 1);
-                // 【v21.32】统计口径与饼图/结算页统一：calcStatus(nodes) || p.status === 'done'
-                const _isDone = (p) => calcStatus(p.nodes) === 'done' || p.status === 'done';
-                const cw = active.filter(p => _isDone(p) && p.doneDate && new Date(p.doneDate) >= ws && new Date(p.doneDate) <= _wSun).length;
-                const cm = active.filter(p => _isDone(p) && p.doneDate && new Date(p.doneDate) >= ms).length;
-                const cy = active.filter(p => _isDone(p) && p.doneDate && new Date(p.doneDate) >= ys).length;
-                ctx2._c = new Chart(ctx2, { type: 'bar', data: { labels: ['本周', '本月', '本年'],
-                        datasets: [{ data: [cw, cm, cy], backgroundColor: ['#f59e0b', '#3b6df0',
-                            '#10b981'
-                        ] }] }, options: { responsive: true, maintainAspectRatio: true,
-                        plugins: { legend: { display: false } } } }); }
-            const ctx3 = document.getElementById('chartLine');
-            if (ctx3) { if (ctx3._c) ctx3._c.destroy(); const now = new Date(); const months = Array.from({ length: 12 },
-                    (_, i) => i + 1 + '月'); const data = new Array(12).fill(0);
-                active.filter(p => (calcStatus(p.nodes) === 'done' || p.status === 'done') && p.doneDate).forEach(p => { const d = new Date(p.doneDate); if (
-                        d.getFullYear() === now.getFullYear()) data[d.getMonth()]++; });
-                ctx3._c = new Chart(ctx3, { type: 'line', data: { labels: months, datasets: [{ data,
-                        borderColor: '#3b6df0', backgroundColor: 'rgba(59,109,240,0.05)',
-                        fill: true }] }, options: { responsive: true, maintainAspectRatio: true,
-                        plugins: { legend: { display: false } } } }); }
+                        datasets: [{ data: [pe, pr, d], backgroundColor: ['#f59e0b', '#3b6df0', '#10b981'], borderWidth: 0 }] },
+                    options: { cutout: '70%', responsive: true, maintainAspectRatio: true,
+                        plugins: { legend: { display: false } } } });
+            }
+            // ③ 近 7 天完成趋势
+            const now = new Date();
+            const labels = [], vals = [];
+            for (let i = 6; i >= 0; i--) {
+                const dt = new Date(now); dt.setDate(now.getDate() - i);
+                const key = fmtLocal(dt);
+                labels.push(['周日','周一','周二','周三','周四','周五','周六'][dt.getDay()]);
+                vals.push(all.filter(function(t){ return S.cdOf(t) === key; }).length);
+            }
+            const avg = (vals.reduce(function(a,b){ return a + b; }, 0) / 7).toFixed(1);
+            const tf = document.getElementById('trendFoot'); if (tf) tf.textContent = '日均完成 ' + avg + ' 项';
+            const ctx3 = document.getElementById('chartTrend');
+            if (ctx3) {
+                if (ctx3._c) ctx3._c.destroy();
+                ctx3._c = new Chart(ctx3, { type: 'line',
+                    data: { labels: labels, datasets: [{ data: vals, borderColor: '#3b6df0',
+                        backgroundColor: 'rgba(59,109,240,0.12)', fill: true, tension: 0.35, pointRadius: 2 }] },
+                    options: { responsive: true, maintainAspectRatio: true,
+                        scales: { y: { beginAtZero: true, ticks: { stepSize: 1, precision: 0 } } },
+                        plugins: { legend: { display: false } } } });
+            }
+            // ④ 任务热力（近 12 周）：主色 rgba 透明梯度，未引入新配色
+            const hg = document.getElementById('heatGrid');
+            if (hg) {
+                const byDay = {};
+                all.forEach(function(t){ const c = S.cdOf(t); if (c) byDay[c] = (byDay[c] || 0) + 1; });
+                const wd = now.getDay();
+                const mon = new Date(now); mon.setDate(now.getDate() - (wd === 0 ? 6 : wd - 1)); mon.setHours(0,0,0,0);
+                const start = new Date(mon); start.setDate(mon.getDate() - 77);
+                const html = [];
+                for (let w = 0; w < 12; w++) {
+                    for (let dd = 0; dd < 7; dd++) {
+                        const dt = new Date(start); dt.setDate(start.getDate() + w * 7 + dd);
+                        const key = fmtLocal(dt);
+                        const cnt = byDay[key] || 0;
+                        const alpha = cnt === 0 ? 0.08 : Math.min(1, 0.25 + cnt * 0.18);
+                        html.push('<span class="heat-cell" style="background:rgba(26,58,92,' + alpha + ');" title="' + key + ' 完成 ' + cnt + ' 项"></span>');
+                    }
+                }
+                hg.innerHTML = html.join('');
+            }
         }
 
         // ============================================================
