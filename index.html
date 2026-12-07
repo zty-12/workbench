@@ -1,4 +1,10 @@
 <!DOCTYPE html>
+<!-- v22.35 2026-12-06
+     ★ 首页卡片顺序再调整：今日待办在上、项目看板在下。
+     【复盘】v22.34 把顺序改成 [项目看板 + 今日待办]，用户实测要的是反过来——今日待办优先展示。
+        本次把今日待办 card（含 focusHost + 列表 + 快速记录）移回项目看板之前。
+     版本戳：app-version 22.34 → 22.35，sw.js CACHE_NAME v78 → v79。
+     ------------------------------------------------------------ -->
 <!-- v22.34 2026-12-06
      ★ 顶格根因修复 + 首页卡片调序。
      【复盘】v22.33 改了周报正文 padding，但①部署时漏升 app-version（仓库仍 21.55，线上 22.33
@@ -837,7 +843,7 @@ v21.51-mobile-split  2026-10-10
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.34">
+    <meta name="app-version" content="22.35">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -6305,6 +6311,19 @@ function renderHome(mc) {
 
         mc.innerHTML = `
             <div class="card">
+              <div class="card-header"><h3>📝 今日待办</h3>
+                <span class="tag" id="focusBadge"></span></div>
+              <!-- v22.28 今日推进 1–3 件：原列表是所有未完成任务，没有"今天做哪几件"的概念。
+                   选中后置顶并加 ★，最多 3 条；按硬截止→关键路径→客户权重→先来后到选。 -->
+              <div id="focusHost" style="margin-bottom:8px;"></div>
+              <div style="max-height:200px;overflow-y:auto;">${tasks.map(t => `<div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid #f1f5f9;"><input type="checkbox" ${t.completed?'checked':''} onchange="toggleTask('${t.id}',this.checked)"><span style="flex:1;">${esc(t.title)}</span><span style="font-size:10px;color:#94a3b8;">${t.dueDate||''}</span><button class="btn btn-xs" onclick="toggleTodayFocus(&quot;${t.id}&quot;)" title="加入/移出今日推进">${loadTodayFocus().ids.indexOf(String(t.id))>=0?'★':'☆'}</button><button class="btn btn-xs btn-ghost" onclick="editTask('${t.id}')">✎</button><button class="btn btn-xs btn-ghost" onclick="deleteTask('${t.id}')">✕</button></div>`).join('') || '<div class="empty-state">暂无待办</div>'}</div>
+              <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;align-items:center;">
+                <select id="todoProj" style="padding:6px 12px;border-radius:30px;border:1px solid #e2e8f0;font-size:13px;background:#fff;"><option value="">通用</option>${active.map(p => `<option value="${p.id}">${esc(p.company)}-${esc(getTplName(p.templateId))}</option>`).join('')}</select>
+                <input id="quickLog" placeholder="记录工作日志（不生成待办）" onkeydown="if(event.key==='Enter')quickLog()" style="flex:1;padding:6px 12px;border-radius:30px;border:1px solid #e2e8f0;font-size:13px;">
+                <button class="btn btn-primary" onclick="quickLog()">记录</button>
+              </div>
+            </div>
+            <div class="card">
               <div class="card-header">
                 <h3>📌 项目看板</h3>
                 <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;flex:1;justify-content:space-between;">
@@ -6358,19 +6377,6 @@ function renderHome(mc) {
                 <div class="kanban-col"><h4>✅ 已完成 (${done.length})</h4>${done.map(p=>kanbanCard(p)).join('')||'<div class="empty-state">—</div>'}</div>
               </div>
               `}
-            </div>
-            <div class="card">
-              <div class="card-header"><h3>📝 今日待办</h3>
-                <span class="tag" id="focusBadge"></span></div>
-              <!-- v22.28 今日推进 1–3 件：原列表是所有未完成任务，没有"今天做哪几件"的概念。
-                   选中后置顶并加 ★，最多 3 条；按硬截止→关键路径→客户权重→先来后到选。 -->
-              <div id="focusHost" style="margin-bottom:8px;"></div>
-              <div style="max-height:200px;overflow-y:auto;">${tasks.map(t => `<div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid #f1f5f9;"><input type="checkbox" ${t.completed?'checked':''} onchange="toggleTask('${t.id}',this.checked)"><span style="flex:1;">${esc(t.title)}</span><span style="font-size:10px;color:#94a3b8;">${t.dueDate||''}</span><button class="btn btn-xs" onclick="toggleTodayFocus(&quot;${t.id}&quot;)" title="加入/移出今日推进">${loadTodayFocus().ids.indexOf(String(t.id))>=0?'★':'☆'}</button><button class="btn btn-xs btn-ghost" onclick="editTask('${t.id}')">✎</button><button class="btn btn-xs btn-ghost" onclick="deleteTask('${t.id}')">✕</button></div>`).join('') || '<div class="empty-state">暂无待办</div>'}</div>
-              <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;align-items:center;">
-                <select id="todoProj" style="padding:6px 12px;border-radius:30px;border:1px solid #e2e8f0;font-size:13px;background:#fff;"><option value="">通用</option>${active.map(p => `<option value="${p.id}">${esc(p.company)}-${esc(getTplName(p.templateId))}</option>`).join('')}</select>
-                <input id="quickLog" placeholder="记录工作日志（不生成待办）" onkeydown="if(event.key==='Enter')quickLog()" style="flex:1;padding:6px 12px;border-radius:30px;border:1px solid #e2e8f0;font-size:13px;">
-                <button class="btn btn-primary" onclick="quickLog()">记录</button>
-              </div>
             </div>
             <div class="chart-row">
               <div class="card"><h4 style="text-align:center;color:var(--primary);font-size:14px;">📊 状态分布</h4><canvas id="chartPie" style="max-height:160px;width:100%;"></canvas></div>
