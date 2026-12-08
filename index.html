@@ -1,4 +1,25 @@
 <!DOCTYPE html>
+<!-- v22.47 2026-12-08
+     ★ 修复「收件箱 → 待转入任务」里改完内容不保存。
+     【根因①】该行的按钮只有「转入安排」「删除」，没有「保存」——保存函数 saveInboxFields()
+        从 v22.16 起就写了，却从未被任何按钮调用（孤儿函数）。改完字段点哪儿都不会写回收件箱；
+        而任何一次重绘（切页、60 秒云端回读）都会用存储里的旧值覆盖输入框 → 编辑内容凭空消失。
+     【根因②】fetchInboxCloud 是「云端整份覆盖本地」：本机刚保存、云端 upsert 还没落库时，
+        下一次云端回读会把旧云端整份写回本地，把刚保存的编辑又冲掉。
+     本次修正：
+     ① inboxRowHtml 补「保存」按钮 → saveInboxFields(id)（与「桌面看板新增的任务」区一致）；
+     ② saveInboxFields 重写：拆出 _collectInboxFields（读+规范化）/ _persistInboxFields（落盘+上云）
+        / _syncInboxRowInputs（回写规范化值），云端没落库时如实提示，不静默假成功；
+     ③ 保存只回写本行输入框、不整块重绘列表 —— 免得冲掉其它行「正在输入还没保存」的内容；
+     ④ 收件箱项加 updatedAt；fetchInboxCloud 改为逐条按 updatedAt 合并（谁新用谁），
+        不再整份覆盖；本地更新的条目会补写回云端；
+     ⑤ 转入安排失败时先把该行编辑内容落盘，避免「白改一场」。
+     ★ 结算管理新增「状态」筛选：
+        按「🎨 结算状态颜色设置」的四态筛选 —— 未完成 / 已完成未结算 / 已完成部分结算 / 已完成全部结算；
+        判定口径与 getStatusColor（行底色）完全一致，PC 端与移动端筛选区都加了下拉，统计数字随之变化。
+        数据填报行只有「已完成未结算 / 已完成全部结算」两种（100% 单期，无部分结算）。
+     版本戳：app-version 22.46 → 22.47
+     ------------------------------------------------------------ -->
 <!-- v22.46 2026-12-08
      ★ 修复 v22.44 回归：数据填报页与任务分配页顶部布局被破坏。
      【复盘】v22.44 为实现「首页看板筛选栏拆两行」，把全局 .filter-pills 改成
@@ -920,7 +941,7 @@ v21.51-mobile-split  2026-10-10
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.46">
+    <meta name="app-version" content="22.47">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -8223,7 +8244,7 @@ function renderSettlement(mc) {
     });
 
     // 【v21.48】构造数据填报结算行（公司/年份/类型），并入结算表格
-    const reportRows = [];
+    let reportRows = [];   // 【v22.47】改为 let：结算状态筛选要过滤填报行
     const _rcCfg = appData.reportCommission || { defaultAmount: 0, perCompany: {}, settledYears: {} };
     // 【v21.56】类型/日期筛选同样作用于数据填报行：
     //   类型：按「模板名 == 填报类型名」匹配——选「排污登记」时执行报告/环保脸谱行全部隐藏；
@@ -8259,6 +8280,25 @@ function renderSettlement(mc) {
             });
         });
     });
+
+    // 【v22.47】结算状态筛选：判定口径与 getStatusColor（行底色）完全一致，
+    //   否则「筛出来的行」和「行的颜色」会对不上。四态与「🎨 结算状态颜色设置」弹窗一一对应：
+    //   incomplete 未完成 / unpaid 已完成未结算 / partial 已完成部分结算 / settled 已完成全部结算
+    const statusFilter = document.getElementById('settlementStatusFilter')?.value || 'all';
+    const _settleStatusKeyOf = function(p) {
+        if (calcStatus(p.nodes) !== 'done') return 'incomplete';
+        const s = appData.settlements.find(st => st.projectId === p.id);
+        if (s && s.fullySettled) return 'settled';
+        if (s && s.settledAmount > 0) return 'partial';
+        return 'unpaid';
+    };
+    if (statusFilter && statusFilter !== 'all') {
+        allProjects = allProjects.filter(function(p) { return _settleStatusKeyOf(p) === statusFilter; });
+        // 数据填报行只有「已完成未结算 / 已完成全部结算」两种（100% 单期，没有部分结算）
+        reportRows = reportRows.filter(function(r) {
+            return (r.settled ? 'settled' : 'unpaid') === statusFilter;
+        });
+    }
 
     const settled = [];
     const notSettled = [];
@@ -8305,6 +8345,11 @@ function renderSettlement(mc) {
     const typeOpts = appData.templates.map(t =>
         `<option value="${t.id}" ${typeFilter === t.id ? 'selected' : ''}>${esc(t.name)}</option>`
     ).join('');
+    // 【v22.47】结算状态筛选下拉的选项（与「🎨 结算状态颜色设置」的四态一致）
+    const statusOpts = [
+        ['all', '全部状态'], ['incomplete', '未完成'], ['unpaid', '已完成未结算'],
+        ['partial', '已完成部分结算'], ['settled', '已完成全部结算']
+    ].map(x => `<option value="${x[0]}" ${statusFilter === x[0] ? 'selected' : ''}>${x[1]}</option>`).join('');
 
     const getStatusColor = (p) => {
         const status = calcStatus(p.nodes);
@@ -8450,6 +8495,9 @@ function renderSettlement(mc) {
                     <select id="settlementTypeFilter" onchange="applySettlementFilter()">
                         <option value="all">全部</option>${typeOpts}
                     </select>
+                    <select id="settlementStatusFilter" onchange="applySettlementFilter()" title="按结算状态筛选" style="flex:0 1 120px;">
+                        ${statusOpts}
+                    </select>
                     <div class="m-settle-date-range">
                         <input type="date" id="settlementStart" value="${startDate}" placeholder="开始日期">
                         <span>~</span>
@@ -8493,6 +8541,10 @@ function renderSettlement(mc) {
                 <label style="font-size:12px;font-weight:500;margin-left:4px;">类型：</label>
                 <select id="settlementTypeFilter" style="padding:4px 10px;border-radius:30px;border:1px solid #e2e8f0;font-size:12px;">
                     <option value="all">全部</option>${typeOpts}
+                </select>
+                <label style="font-size:12px;font-weight:500;margin-left:4px;">状态：</label>
+                <select id="settlementStatusFilter" onchange="applySettlementFilter()" title="按结算状态筛选（与🎨颜色设置四态一致）" style="padding:4px 10px;border-radius:30px;border:1px solid #e2e8f0;font-size:12px;">
+                    ${statusOpts}
                 </select>
                 <button class="btn btn-primary btn-sm" onclick="applySettlementFilter()">筛选</button>
                 <button class="btn btn-sm btn-ghost" onclick="clearSettlementFilter()">清除</button>
@@ -8802,6 +8854,9 @@ function renderSettlement(mc) {
             document.getElementById('settlementStart').value = '';
             document.getElementById('settlementEnd').value = '';
             document.getElementById('settlementTypeFilter').value = 'all';
+            // 【v22.47】结算状态筛选一并清除
+            const _stEl = document.getElementById('settlementStatusFilter');
+            if (_stEl) _stEl.value = 'all';
             renderSettlement(document.getElementById('mainContent'));
         }
 
@@ -9050,7 +9105,36 @@ function renderSettlement(mc) {
               })
               .catch(function(e) { console.error('[v22.22] 收件箱定点移除异常:', e); return false; });
         }
-        // 读云端收件箱：云端有数据则以云端为准并回填本地缓存；云端空则把本地存量迁移上云
+        // 【v22.47】收件箱条目时间戳（毫秒）；旧数据没有该字段 → 视为 0
+        function _inboxUpdatedAt(x) {
+            const v = Date.parse(x && x.updatedAt ? x.updatedAt : '');
+            return isNaN(v) ? 0 : v;
+        }
+        // 【v22.47】双端逐条合并：同一 id 以 updatedAt 大者为准（相等时云端优先，保持原「云端权威」语义）；
+        //   只在本地存在的条目保留（本机新记/还没上云），只在云端存在的也保留（其它设备新增）。
+        //   ★ 为什么必须逐条合并：原实现是「云端整份覆盖本地」。本机刚点「保存」、云端 upsert
+        //     还没落库时，下一次云端回读会把旧云端整份写回本地 → 用户刚保存的编辑内容又没了。
+        function _mergeInboxLists(remoteRaw, localRaw) {
+            const map = {};
+            const order = [];
+            const put = function(x, src) {
+                const key = String(x && x.id !== undefined && x.id !== null ? x.id : '');
+                if (!key) return;
+                if (!map[key]) { map[key] = { item: x, src: src }; order.push(key); return; }
+                if (_inboxUpdatedAt(x) > _inboxUpdatedAt(map[key].item)) map[key] = { item: x, src: src };
+            };
+            (remoteRaw || []).forEach(function(x) { put(x, 'cloud'); });
+            (localRaw || []).forEach(function(x) { put(x, 'local'); });
+            const list = [];
+            let localWins = false;
+            order.forEach(function(k) {
+                const rec = map[k];
+                if (rec.src === 'local') localWins = true;
+                list.push(rec.item);
+            });
+            return { list: list, localWins: localWins };
+        }
+        // 读云端收件箱：与本地逐条合并（谁新用谁）；墓碑过滤后回写云端清理残留
         // 【v22.16】先拉墓碑，过滤已转入/已删项，避免对端旧数据回推复活
         function fetchInboxCloud(cb) {
             const apply = function() {
@@ -9068,24 +9152,17 @@ function renderSettlement(mc) {
                               if (Array.isArray(parsed)) parsed.forEach(function(x) { remoteRaw.push(x); });
                           } catch (e) { console.error('[v22.6] 收件箱解析失败:', e); }
                       }
-                      const remote = filterTombstoned(remoteRaw);
-                      const local = filterTombstoned(loadInbox());
-                      if (remoteRaw.length) {
-                          // 云端为准：回填本地缓存（保持两端一致）；墓碑过滤掉残留则回写云端清理
-                          localStorage.setItem(INBOX_KEY, JSON.stringify(remote));
-                          if (remote.length !== remoteRaw.length) syncInboxToCloud(remote);
-                          updateInboxBadge();
-                          _wbInboxCloudReady = true;
-                          if (cb) cb(remote);
-                      } else if (local.length) {
-                          // 云端空但本地有 → 迁移上云（首次使用场景）
-                          syncInboxToCloud(local);
-                          _wbInboxCloudReady = true;
-                          if (cb) cb(local);
-                      } else {
-                          _wbInboxCloudReady = true;
-                          if (cb) cb(local);
+                      // 【v22.47】逐条合并（updatedAt 大者胜），不再「云端整份覆盖本地」
+                      const merged = _mergeInboxLists(remoteRaw, loadInbox());
+                      const mergedLive = filterTombstoned(merged.list);
+                      localStorage.setItem(INBOX_KEY, JSON.stringify(mergedLive));
+                      // 回写云端的两种情况：① 本地更新的条目还没上云 ② 墓碑过滤后条目变少（清理云端残留）
+                      if (merged.localWins || mergedLive.length !== merged.list.length) {
+                          syncInboxToCloud(mergedLive);
                       }
+                      updateInboxBadge();
+                      _wbInboxCloudReady = true;
+                      if (cb) cb(mergedLive);
                   })
                   .catch(function(e) {
                       console.error('[v22.6] 收件箱读取失败:', e);
@@ -9341,7 +9418,8 @@ function renderSettlement(mc) {
             arr.push({ id: 'inbox_' + Date.now(), title: title, score: score, est_min: est,
                        source: proj || 'inbox', task_id: null, createdAt: fmtLocal(),
                        origin: origin, dueDate: dueDate,
-                       isHardDeadline: isHard, nextAction: nextAction });
+                       isHardDeadline: isHard, nextAction: nextAction,
+                       updatedAt: new Date().toISOString() });   // 【v22.47】双端合并用的时间戳
             saveInbox(arr);
             inp.value = '';
             const sEl = document.getElementById('inboxScore'); if (sEl) sEl.value = '5';
@@ -9361,26 +9439,84 @@ function renderSettlement(mc) {
             renderInbox(document.getElementById('mainContent'), { skipCloud: true });   // 【v22.20 #5】乐观渲染
             showToast('🗑️ 已从收件箱删除');
         }
-        // 【v22.16】保存行内编辑的字段变更到收件箱项（任务名/项目/积分/估时）
-        function saveInboxFields(id) {
+        // 【v22.47】读取「待转入任务」行内编辑框的规范化字段（纯读取，不落盘）
+        function _collectInboxFields(id) {
             const g = function(pref) { const el = document.getElementById(pref + id); return el ? String(el.value || '').trim() : ''; };
-            const title = g('ib_title_');
-            if (!title) { showToast('⚠️ 任务名不能为空'); return; }
+            const hardEl = document.getElementById('ib_hard_' + id);
+            return {
+                title: g('ib_title_'),
+                score: Math.max(1, Math.min(10, parseInt(g('ib_score_'), 10) || 5)),
+                est_min: Math.max(5, Math.min(6000, parseInt(g('ib_est_'), 10) || 60)),
+                source: g('ib_proj_') || 'inbox',
+                origin: g('ib_origin_') || '',
+                dueDate: g('ib_due_') || '',
+                isHardDeadline: !!(hardEl && hardEl.checked),
+                nextAction: g('ib_next_') || ''
+            };
+        }
+        // 【v22.47】把字段写回收件箱项（本地 + 云端），返回 Promise<boolean>（false = 云端没落库）
+        function _persistInboxFields(id, f) {
             const arr = loadInbox();
             const item = arr.find(function(x) { return String(x.id) === String(id); });
-            if (!item) return;
-            item.title = title;
-            item.score = Math.max(1, Math.min(10, parseInt(g('ib_score_'), 10) || 5));
-            item.est_min = Math.max(5, Math.min(6000, parseInt(g('ib_est_'), 10) || 60));
-            item.source = g('ib_proj_') || 'inbox';
-            // 【v22.28】四字段一并保存
-            item.origin = g('ib_origin_') || '';
-            item.dueDate = g('ib_due_') || '';
-            const hardEl = document.getElementById('ib_hard_' + id);
-            item.isHardDeadline = !!(hardEl && hardEl.checked);
-            item.nextAction = g('ib_next_') || '';
-            saveInbox(arr);
-            showToast('✅ 已保存字段');
+            if (!item) return Promise.resolve(false);
+            item.title = f.title;
+            item.score = f.score;
+            item.est_min = f.est_min;
+            item.source = f.source;
+            item.origin = f.origin;
+            item.dueDate = f.dueDate;
+            item.isHardDeadline = f.isHardDeadline;
+            item.nextAction = f.nextAction;
+            // 【v22.47】更新时间戳：双端合并时用它判断哪份更新（见 _mergeInboxLists）
+            item.updatedAt = new Date().toISOString();
+            return Promise.resolve(saveInbox(arr)).then(function(ok) { return ok !== false; });
+        }
+        // 【v22.47】把规范化后的值回写到该行输入框。
+        //   刻意不整块重绘列表：重绘会连带冲掉其它行「正在输入、还没点保存」的内容。
+        function _syncInboxRowInputs(id, f) {
+            const set = function(pref, val) { const el = document.getElementById(pref + id); if (el) el.value = val; };
+            set('ib_title_', f.title);
+            set('ib_score_', f.score);
+            set('ib_est_', f.est_min);
+            set('ib_origin_', f.origin);
+            set('ib_due_', f.dueDate);
+            set('ib_next_', f.nextAction);
+            const sel = document.getElementById('ib_proj_' + id);
+            if (sel) sel.value = f.source;
+            const hb = document.getElementById('ib_hard_' + id);
+            if (hb) hb.checked = f.isHardDeadline;
+            // 硬节点且到期日 <= 今天 → 行首标红（与 inboxRowHtml 的 urgent 口径一致）
+            const titleEl = document.getElementById('ib_title_' + id);
+            const row = titleEl && titleEl.closest ? titleEl.closest('.ui22-inbox-edit-row') : null;
+            if (row) {
+                const today = fmtLocal(new Date());
+                row.classList.toggle('ib-urgent', !!(f.isHardDeadline && f.dueDate && f.dueDate <= today));
+            }
+        }
+        // 【v22.16 / v22.47 修正】保存行内编辑的字段变更到收件箱项
+        //   【v22.47 修的 bug】本函数此前从未被任何按钮调用（孤儿函数）：「待转入任务」行
+        //   只有「转入安排」「删除」，没有「保存」→ 改完字段点哪儿都不会写回收件箱；
+        //   而任何一次重绘（切页、60 秒云端回读）都会用存储里的旧值覆盖输入框 → 编辑内容凭空消失。
+        //   现补「保存」按钮入口 + 云端落库确认（不静默假成功）+ 规范化值回写。
+        function saveInboxFields(id) {
+            const btn = document.querySelector('button[onclick="saveInboxFields(\'' + id + '\')"]');
+            if (btn && btn.dataset.busy === '1') return;
+            const f = _collectInboxFields(id);
+            if (!f.title) { showToast('⚠️ 任务名不能为空'); return; }
+            if (btn) { btn.dataset.busy = '1'; btn.disabled = true; btn.textContent = '保存中…'; }
+            const done = function(ok) {
+                if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = '保存'; delete btn.dataset.busy; }
+                if (ok) {
+                    _syncInboxRowInputs(id, f);
+                    showToast('✅ 已保存字段');
+                } else {
+                    showToast('⚠️ 已保存到本机，云端同步失败（稍后会自动重试）');
+                }
+            };
+            _persistInboxFields(id, f).then(done).catch(function(e) {
+                console.error('[v22.47] 收件箱字段保存异常:', e);
+                done(false);
+            });
         }
         // 转入插单队列：写 task_plans（与桌面记插单同一张表），供桌面端排程读取
         function inboxToPlan(id) {
@@ -9413,6 +9549,10 @@ function renderSettlement(mc) {
             withTimeoutFallback(commitInboxToPlans([payload]), 15000, false).then(function(ok) {
                 if (!ok) {
                     finish();
+                    // 【v22.47】转入失败时先把这一行的编辑内容落盘，避免「白改一场」
+                    _persistInboxFields(id, _collectInboxFields(id)).catch(function(e) {
+                        console.warn('[v22.47] 转入失败后保存编辑内容异常:', e);
+                    });
                     showToast('⚠️ 转入未完成，请检查网络后重试（收件箱项已保留）');
                     return;
                 }
@@ -9474,6 +9614,7 @@ function renderSettlement(mc) {
                 + '<input class="form-input ib-due" type="date" id="ib_due_' + id + '" value="' + esc(due) + '" title="截止日期">'
                 + '<label class="ib-hard" title="硬截止：必须按期完成"><input type="checkbox" id="ib_hard_' + id + '"' + hard + '> 硬</label>'
                 + '<input class="form-input ib-next" id="ib_next_' + id + '" value="' + esc(next) + '" placeholder="下一步（等谁/等什么）" title="下一步动作；等资料时写「等XX，预计X月X日」">'
+                + '<button class="btn btn-xs btn-ghost" onclick="saveInboxFields(\'' + id + '\')" title="保存这一行的修改（不转入安排）">保存</button>'
                 + '<button class="btn btn-sm btn-primary" data-ibtn="' + id + '" onclick="inboxToPlan(\'' + id + '\')">转入安排</button>'
                 + '<button class="btn btn-xs btn-ghost" onclick="deleteInboxItem(\'' + id + '\')">删除</button>'
                 + '</div>';
@@ -10044,7 +10185,8 @@ function renderSettlement(mc) {
                 <div class="card">
                   <div class="card-header"><h3>📋 待转入任务</h3><span class="tag">${arr.length} 条</span></div>
                   <div style="font-size:12px;color:var(--text-secondary,#64748b);margin-bottom:10px;">
-                    可直接改任务名 / 关联项目 / 积分 / 估时，改完点「转入安排」写入今日安排（桌面端同步可见）。
+                    可直接改任务名 / 关联项目 / 积分 / 估时 / 来源 / 截止 / 硬节点 / 下一步；
+                    改完点「保存」先存下来，或直接点「转入安排」写入今日安排（桌面端同步可见）。
                   </div>
                   <div id="inboxLocalHost">${arr.length ? '<div class="ui22-inbox-list">' + arr.map(inboxRowHtml).join('') + '</div>' : '<div class="empty-state">收件箱是空的，先记几个碎片任务吧</div>'}</div>
                 </div>
