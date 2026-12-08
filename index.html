@@ -1,4 +1,17 @@
 <!DOCTYPE html>
+<!-- v22.46 2026-12-08
+     ★ 修复 v22.44 回归：数据填报页与任务分配页顶部布局被破坏。
+     【复盘】v22.44 为实现「首页看板筛选栏拆两行」，把全局 .filter-pills 改成
+        flex-direction:column + gap:8px，但另外两处也复用同一 class 且直接放 span：
+        ① 数据填报页 tab 行（执行报告 / 环保脸谱）→ 变成纵向，"执行报告"被拉成整条深蓝大条；
+        ② 任务分配页 card-header 右侧类型筛选（全部/预审/环评…）→ 竖排成一列，
+           并因 .card-header 是 justify-content:space-between，标题被挤到窄条、按钮全堆到右侧。
+     本次：① .filter-pills 基础规则恢复横向（display:flex; gap:4px; flex-wrap:wrap）；
+        ② 新增 .filter-pills-stack（仅首页看板 PC 端用）保持两行布局不变；
+        ③ 首页看板容器改用 class="filter-pills filter-pills-stack"。
+        移动端走 m-filter-bar 分支，不受影响；筛选逻辑(setHF/setTF/switchReportTab)零改动。
+     版本戳：app-version 22.45 → 22.46
+     ------------------------------------------------------------ -->
 <!-- v22.45 2026-12-07
      - 趋势图：maintainAspectRatio:false + wrap 限宽居中，不再靠左留白、比例接近2:1
      - 热力图：wrap flex:1 撑满卡片 + 格子调大，垂直居中
@@ -907,7 +920,7 @@ v21.51-mobile-split  2026-10-10
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.45">
+    <meta name="app-version" content="22.46">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -1101,7 +1114,8 @@ body { background:var(--bg); display:flex; height:100vh; overflow:hidden; color:
 .node-status-btn.status-pending { background:var(--warning-light); border-color:#fdba74; color:#c2410c; }
 .node-status-btn.status-progress { background:var(--primary-bg-light); border-color:#a5b4fc; color:var(--primary-light); }
 .node-status-btn.status-done { background:var(--success-light); border-color:#6ee7b7; color:#0d8840; }
-.filter-pills { display:flex; flex-direction:column; gap:8px; }
+.filter-pills { display:flex; gap:4px; flex-wrap:wrap; }
+.filter-pills.filter-pills-stack { flex-direction:column; gap:8px; }
 .filter-pill-row { display:flex; gap:4px; flex-wrap:wrap; align-items:center; }
 .filter-pills span { display:inline-flex; align-items:center; justify-content:center; height:32px; padding:0 14px; border-radius:30px; cursor:pointer; font-size:12px; background:#f1f5f9; color:#475569; border:1px solid transparent; transition:all 0.2s; box-sizing:border-box; }
 .filter-pills span:hover { background:#e2e8f0; }
@@ -6439,7 +6453,7 @@ function renderHome(mc) {
               <button class="btn btn-primary btn-sm m-filter-new" onclick="openProjectModal()">+ 新建</button>
             </div>
           ` : `
-            <div class="filter-pills">
+            <div class="filter-pills filter-pills-stack">
               <div class="filter-pill-row">
                 <span class="${ft==='all'?'active':''}" onclick="setHF('type','all')">全部</span>
                 ${appData.templates.map(t => `<span class="${ft===t.id?'active':''}" onclick="setHF('type','${t.id}')">${esc(t.name)}</span>`).join('')}
