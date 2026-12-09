@@ -1,950 +1,49 @@
 <!DOCTYPE html>
-<!-- v22.48 2026-12-09
-     ★ A. Supabase egress 降量（邮件：2027-01-05 起执行 Fair Use，egress > 5.5GB）：
-        ① loadLatestSnapshot 改「先探测后拉取」：先只查 id/created_at，指纹一致就不读 ~120KB payload；
-           显式「恢复最新版本」用 force=true 强制拉取。
-        ② 后台标签页停止轮询（document.hidden），回前台补一次；③ 同步周期 30s → 60s。
-     ★ B. 节点流水线滚动推进：
-        ① cycleNode 完成节点后自动带出紧邻下一节点为任务（开关默认开，只带一个，复用 nodeIndex 防重）；
-        ② 节点/任务加 est_min（模板节点有默认值，首页可改），排程(_slotsLongAlloc)按估时分配分钟；
-        ③ 收件箱可把插单标记成「项目附加节点」（nodeIndex=-1），挂在项目下但不改模板节点、不计入进度。
-     所有新行为可用开关关闭；旧数据无字段时走原有逻辑。
--->
-<!-- v22.47 2026-12-08
-     ★ 修复「收件箱 → 待转入任务」里改完内容不保存。
-     【根因①】该行的按钮只有「转入安排」「删除」，没有「保存」——保存函数 saveInboxFields()
-        从 v22.16 起就写了，却从未被任何按钮调用（孤儿函数）。改完字段点哪儿都不会写回收件箱；
-        而任何一次重绘（切页、60 秒云端回读）都会用存储里的旧值覆盖输入框 → 编辑内容凭空消失。
-     【根因②】fetchInboxCloud 是「云端整份覆盖本地」：本机刚保存、云端 upsert 还没落库时，
-        下一次云端回读会把旧云端整份写回本地，把刚保存的编辑又冲掉。
-     本次修正：
-     ① inboxRowHtml 补「保存」按钮 → saveInboxFields(id)（与「桌面看板新增的任务」区一致）；
-     ② saveInboxFields 重写：拆出 _collectInboxFields（读+规范化）/ _persistInboxFields（落盘+上云）
-        / _syncInboxRowInputs（回写规范化值），云端没落库时如实提示，不静默假成功；
-     ③ 保存只回写本行输入框、不整块重绘列表 —— 免得冲掉其它行「正在输入还没保存」的内容；
-     ④ 收件箱项加 updatedAt；fetchInboxCloud 改为逐条按 updatedAt 合并（谁新用谁），
-        不再整份覆盖；本地更新的条目会补写回云端；
-     ⑤ 转入安排失败时先把该行编辑内容落盘，避免「白改一场」。
-     ★ 结算管理新增「状态」筛选：
-        按「🎨 结算状态颜色设置」的四态筛选 —— 未完成 / 已完成未结算 / 已完成部分结算 / 已完成全部结算；
-        判定口径与 getStatusColor（行底色）完全一致，PC 端与移动端筛选区都加了下拉，统计数字随之变化。
-        数据填报行只有「已完成未结算 / 已完成全部结算」两种（100% 单期，无部分结算）。
-     版本戳：app-version 22.46 → 22.47
-     ------------------------------------------------------------ -->
-<!-- v22.46 2026-12-08
-     ★ 修复 v22.44 回归：数据填报页与任务分配页顶部布局被破坏。
-     【复盘】v22.44 为实现「首页看板筛选栏拆两行」，把全局 .filter-pills 改成
-        flex-direction:column + gap:8px，但另外两处也复用同一 class 且直接放 span：
-        ① 数据填报页 tab 行（执行报告 / 环保脸谱）→ 变成纵向，"执行报告"被拉成整条深蓝大条；
-        ② 任务分配页 card-header 右侧类型筛选（全部/预审/环评…）→ 竖排成一列，
-           并因 .card-header 是 justify-content:space-between，标题被挤到窄条、按钮全堆到右侧。
-     本次：① .filter-pills 基础规则恢复横向（display:flex; gap:4px; flex-wrap:wrap）；
-        ② 新增 .filter-pills-stack（仅首页看板 PC 端用）保持两行布局不变；
-        ③ 首页看板容器改用 class="filter-pills filter-pills-stack"。
-        移动端走 m-filter-bar 分支，不受影响；筛选逻辑(setHF/setTF/switchReportTab)零改动。
-     版本戳：app-version 22.45 → 22.46
-     ------------------------------------------------------------ -->
-<!-- v22.45 2026-12-07
-     - 趋势图：maintainAspectRatio:false + wrap 限宽居中，不再靠左留白、比例接近2:1
-     - 热力图：wrap flex:1 撑满卡片 + 格子调大，垂直居中
-     - 看板恢复列内滚动（card/kanbanGrid flex:1 + min-height:0，列 overflow-y:auto），页面不再被撑长
-     - 基于 v22.44
--->
-<!-- v22.44 2026-12-07
-     - PC端项目看板筛选栏拆两行：类型(全部/预审/环评/应急预案)一行，状态(全部/未开始/进行中/已完成)+搜索一行
-     - 仅 HTML 结构 + CSS，筛选逻辑(setHF)不变；移动端 m-filter-bar 不受影响
-     - 基于 v22.43
--->
-<!-- v22.43 2026-12-07
-     - 看板列高随内容自然撑开（去掉 min-height:0 + flex:1 锁高），已完成列多卡片完整显示
-     - 两列等高用 grid stretch + 列 min-height:auto 实现
-     - 基于 v22.42（通栏 + cqw 等比缩放）
--->
-<!-- v22.42 2026-12-07
-     - 响应式自适应：三区块去 max-width 限宽恢复通栏（全屏与其他页面匹配）
-     - 数据卡用容器查询 cqw，图表随卡片宽度等比缩放（任何显示比例观感一致）
-     - 看板取消内部滚动，内容自然撑开，已完成列多卡片完整显示
-     - 基于 v22.41
--->
-<!-- v22.41 2026-12-07
-     - 修正限宽居中：加 width:100% 否则 flex column 下 margin:auto 会让区块收缩到内容宽度
-     - 看板列 min-height 320->380，完整容纳卡片含底部按钮
-     - 基于 v22.40
--->
-<!-- v22.40 2026-12-07
-     - 欢迎条/数据卡/看板待办三区块统一 max-width:1440px 居中：超宽屏不再过宽、也不再右侧空
-     - 修复看板卡片被裁：.kanban-col 需 >= 卡片高度，给列足够 min-height（不再被 flex 压扁）
-     - 基于 v22.39，仅 CSS
--->
-<!-- v22.39 2026-12-07
-     - 数据卡去掉 max-width:1600px，恢复通栏，超宽全屏右侧不再空
-     - 矮窗口紧凑模式：进一步压缩上方数据卡，看板改 min-height 自然撑开，卡片内容不再被裁
-     - 基于 v22.38，仅 CSS；配色/同步/排程/其他页面不动
--->
-<!-- v22.38 2026-12-07
-     - 首页4个数据卡：图表放大、卡片限宽居中，比例贴近效果图（配色未改）
-     - 矮窗口(高<=820px)紧凑模式：一屏放下欢迎条/数据卡/看板待办，避免内容被裁
-     - 基于 v22.37 两列等高成果，不改同步/排程/其他页面
--->
-<!-- v22.37 2026-12-07
-     ★ 首页看板/待办两列高度均衡（只改高度分配，配色不动）。
-     【复盘】v22.36 两列 align-items:start 且各自按内容高度 → 看板项目一多就比待办高，
-        右侧待办下方空一大片；内容少时两列都矮，页面底部也空。
-     本次：① grid 改 align-items:stretch + min-height:clamp(360px,52vh,620px)，两列等高并填满视口下部；
-        ② 看板区 flex:1 + min-height:0 + overflow-y:auto，移除 JS 写死的 45vh —— 项目再多也只在
-           卡片内滚动，不再把整行撑高，右侧待办始终等高；
-        ③ 待办列表 flex:1 内部滚动、底部快捷栏 flex-shrink:0 贴底；
-        ④ ≤1100px 单列时恢复自然高度（min-height:0 + 各自 max-height），不影响移动端。
-     版本戳：app-version 22.36 → 22.37（本次仅本地预览，暂不发布）。
-     ------------------------------------------------------------ -->
-<!-- v22.36 2026-12-07
-     ★ 首页布局按「F数据可视化」效果图重排（只改布局，不改配色）。
-     ① 新增顶部欢迎条 + 4 个统计卡（待完成 / 今日推进 / 本周完成 / 逾期）。
-     ② 新增 4 个数据可视化卡：任务完成率环形 / 项目状态分布环形 / 近 7 天完成趋势 / 任务热力（近 12 周）。
-     ③ 项目看板与今日待办改为左右并排（左看板 1.9fr、右待办 1fr）；移动端仍为待办在上单列堆叠。
-     ④ 所有新增样式沿用现有主题变量（--primary/#1a3a5c、--success、--warning、--danger、
-        --card、--border、--text、--text-secondary、--primary-bg-light、--radius、--shadow）；
-        图表色沿用现有色板 #f59e0b/#3b6df0/#10b981，热力图用主色 rgba 透明梯度，未引入新配色。
-     ⑤ 统计口径：完成任务日期取 completedDate，缺失时回退 planDate/dueDate（与 v22.25 收紧口径一致）。
-     版本戳：app-version 22.35 → 22.36（本次仅本地预览，暂不发布）。
-     ------------------------------------------------------------ -->
-<!-- v22.35 2026-12-06
-     ★ 首页卡片顺序再调整：今日待办在上、项目看板在下。
-     【复盘】v22.34 把顺序改成 [项目看板 + 今日待办]，用户实测要的是反过来——今日待办优先展示。
-        本次把今日待办 card（含 focusHost + 列表 + 快速记录）移回项目看板之前。
-     版本戳：app-version 22.34 → 22.35，sw.js CACHE_NAME v78 → v79。
-     ------------------------------------------------------------ -->
-<!-- v22.34 2026-12-06
-     ★ 顶格根因修复 + 首页卡片调序。
-     【复盘】v22.33 改了周报正文 padding，但①部署时漏升 app-version（仓库仍 21.55，线上 22.33
-        是后补的），SW 缓存未可靠失效 → 部分用户仍看到旧页面；②只改了 padding 没抓到真正缩进源。
-     本次修正：
-     ① 顶格根因：周报正文用 white-space:pre-wrap，而草稿文本开头残留换行/空格 → 渲染出"空的首行"，
-        视觉上 bullet 被推到中间。reportContentToSafeHtml 增加 strip 首尾空白，从源头根除。
-     ② 周报编辑器/快照/移动端三处 .field-content padding 8px/4px → 0，并补 text-indent:0，
-        双保险确保 bullet 贴左。
-     ③ 首页卡片调序：mc.innerHTML 由 [今日待办 + 项目看板] 改为 [项目看板 + 今日待办]，
-        今日待办整块（card + focusHost + 列表 + 快速记录）移到项目看板之后。
-     版本戳：app-version 22.33 → 22.34，sw.js CACHE_NAME v77 → v78。
-     ------------------------------------------------------------ -->
-<!-- v22.25-safety 2026-12-01
-     ★ 全面体检后的 4 项网页端修复（配合桌面端 v22.20 的 3 项）。
-     ① 周报完成口径收紧：v22.21 为「避免整栏空白」放宽成「无 completedDate 就算完成」，
-        导致 10 条几个月前的历史完成全被塞进「本周完成」。现改为：有 completedDate 必须在
-        本周区间内；无 completedDate 时取其 planDate/dueDate，同样必须落在本周，否则不计。
-     ② 删除失败回滚：原实现无论云端成败都先把行从 UI 抹掉，同步失败时刷新又出现，
-        用户以为「删除无效」。现在墓碑与重排都失败时恢复列表并提示，失败不再伪装成功。
-     ③ 收件箱墓碑加时间戳与 TTL：原实现固定 slice(-500)，长期使用后新记录被截掉 →
-        已删项复活。现存 {id,at}，按 30 天淘汰，并兼容旧的纯字符串数组；
-        云端仍写纯 id 数组以兼容桌面端。
-     ------------------------------------------------------------ -->
-<!-- v22.24-id-collision 2026-12-01
-     ★ 修复「上午的培训消失、新转入的任务也没了」——根因是 id 撞号导致整行被覆盖。
-     【证据链】云端 plan_1 的 created_at 仍是 03:47:33（培训创建的原始时间戳），
-     但 title 变成了「能评报告数据核对」→ 不是删除，是同一行被覆盖（按 id upsert）。
-     【根因】桌面端 _new_plan_id 只识别 `plan_数字` 形态并取最大+1：
-       · 网页/云端 id 形如 plan_mx4a2fiq_0，完全不参与计算 → mx 恒为 0；
-       · 调用方传入的 out 只含「本地历史 + 本次新片段」，看不到云端其它行；
-       · 于是新任务被分配成 plan_1，上传按 id 合并，直接把培训那行顶掉。
-     同一处也有网页端隐患：_reusable 用 task_id||title 作键，
-     task_id 全为 null 时同名不同来源会互相抢 id。
-     修复：
-     ① 桌面端 _new_plan_id 改为时间戳式 plan_<b36毫秒>_<序号>（与网页端同风格），
-        不再与任何历史 plan_数字 撞号；
-     ② 网页端 _reusable 复用键收紧为 id:<task_id> 或 t:<title>|s:<source>；
-     ③ 网页端新增 _takenIds 兜底，新分配 id 绝不与任何已有 id 重合。
-     数据修复：恢复被覆盖的 plan_1 为「国家监测平台培训」(12/1 am, done 150分)，
-     「能评报告数据核对」改用新 id plan_mx4r0001_0 排入 12/1 下午。
-     ------------------------------------------------------------ -->
-<!-- v22.23-id-stable 2026-12-01
-     ★ 修复「删掉的任务刷新后又回来」。
-     【根因】_slotsScheduleInsert 无条件用 `plan_+Date.now()+_序号` 生成新 id：
-       · 只要发生一次重排（删一条、插一条、转入一条都会触发），当天所有未完成行
-         都会被换成全新 id，旧 id 变成 stale 被删除；
-       · 而墓碑(plan_del_tombstones)按 id 记录，记的是旧 id → 拦不住新 id；
-       · 同时该函数把 done 行整个丢掉（只把 planned/carried 收进 agg），
-         done 行不参与 out，只能靠调用方 stale 判定里 status!=='done' 侥幸保住。
-     用户实测：删掉「收集资料」「工艺整理」，云端 id 从 plan_mx4nv9yl_0/plan_mx4nvban_0
-     变成 plan_mx4onozm_0/plan_mx4onqj2_0（时间戳 20:38:28/20:38:30），墓碑里躺着旧 id，
-     于是刷新后同名任务"回来"了。
-     修复：
-     ① 新增 preserved：done 行原样并入 out，id/状态/时长完全不被重排改写；
-     ② 新增 _reusable id 池：按 task_id||title 复用该任务原有的片段 id，
-        不再整批换号，墓碑因此持续命中；
-     ③ 入队前过滤已墓碑 id（_tombNow），即使调用方漏滤也不会被排回来；
-     ④ reschedulePlans 的 stale 判定补充：已墓碑 id 一律 stale、done 永不算 stale；
-     ⑤ 新增本地镜像 _planTombCache / fetchPlanTombstones / loadPlanTombstones，
-        供重排同步读取墓碑（网页端原先只有写、没有读）。
-     ------------------------------------------------------------ -->
-<!-- v22.22-inbox-clearing 2026-12-01
-     ★ 修复「备案已转入成为任务，却依旧显示在待转入 / 桌面看板新增任务」。
-     【复盘】v22.21 三项改动本身方向正确，但①部署时漏升 app-version（仍 22.20），
-     版本探测检测不到差异 → 浏览器不自动刷新，用户实测跑的还是旧代码；②过滤条件写错。
-     本次修正：
-     ① app-version 22.20 → 22.22，并同步 sw.js CACHE_NAME v68 → v69。
-        这是让线上新代码真正送达浏览器的必要一步（侧边栏版本标会显示 v22.22）。
-     ② 桌面任务栏过滤条件纠正：v22.21 只排除 source==='inbox'，但收件箱项转入时保留的是
-        原来的 source（如 node:可扬 - 环评 - 报告编制），永远不等于 'inbox' → 「备案」
-        转入后仍被当作桌面新增任务收进本栏。改为只认 source==='new'（桌面新建写死的值）。
-     ③ 收件箱清理改为「读-改-写定点摘除 + 等墓碑真正落云」：新增
-        removeInboxItemFromCloud(id)，先拉云端最新 content 再剔除该 id 写回，避免
-        saveInbox 整份覆盖把别的条目抹掉；saveInbox 改为返回 Promise，转入流程等
-        云端摘除与墓碑写入都完成才提示成功，半成功时明确告知而非静默。
-        云端实测证据：计划行 created_at 05:50:01Z 已写入，但 inbox.updated_at 停在
-        05:49:56Z、墓碑无该 id → 证实旧代码在计划写成功后收件箱清理并未落地。
-     ④ 修掉 withTimeout 同名覆盖：4049 行与 9173 行各定义一个同名函数（同一全局作用域），
-        后者覆盖前者 → 超时不再 reject 而是 resolve(fallback)，fetchAllRows 的
-        「拉取超时」分支成了死代码，真正超时被当成「接口返回 false」，无法区分。
-        现第二个改名 withTimeoutFallback，5 处调用点同步更新。
-     ------------------------------------------------------------ -->
-<!-- v22.21-planfix 2026-12-01
-     ★ 修复「收件箱转入后仍在待转入 / 同一任务重复出现在两栏 / 周报本周完成为空」。
-     ① 墓碑只增不减：saveInboxTombstones 原为整份覆盖（new Set(ids)），而删除与转入
-        两处调用都只传单个 id → 每写一次就抹掉历史墓碑，已转入项失去保护、下次拉云端
-        复活。改为「先读本地存量再合并」，云端同样读-改-写，最多留 500 条。
-     ② 桌面任务栏按来源过滤：桌面从收件箱转入时 task_id 也为 null（收件箱项无 task
-        关联），原 loadDeskTasks 仅按 task_id is null 捞取 → 同一条既在「待转入任务」
-        又在「桌面看板新增的任务」。现排除 source=inbox 与已墓碑 id。
-     ③ 周报完成口径改为双来源并集：tasks.completed 之外，并入本周 task_plans
-        status='done' 的行（在看板勾完成只写 task_plans）。原实现只认前者 → 「本周完成」
-        恒为空，同一任务又落进「未完成与原因」。已计入完成的任务不再出现在未完成栏。
-     ④ 新增 ensureWeekPlans()：_allPlansForWeek 此前只有读取、从未赋值，
-        「本周完成/未完成原因/下周三件事」里来自看板的部分因此恒为空。现首次渲染补拉
-        一次本周计划；用一次性标记兜住空数据场景，避免渲染↔回调解形成死循环。
-     ------------------------------------------------------------ -->
-<!-- v22.20-perf-and-correctness 2026-11-29
-     ① 报告编辑器不再覆盖手工编辑：手工字段打标记，自动字段只在未手工编辑时生成；
-        切换周报/月报页签不把自动展示值写回内容。
-     ② 编辑器加「套用五段式」按钮（方案B：默认模板不变，用户主动点才替换）。
-     ③ 计划写入（删除/保存/转入）后清日历缓存并强制刷新，杜绝“删了还显示、插了看不见”。
-     ④ 报告字段输入防抖 400ms + 失焦立即落盘；内存态即时更新。
-     ⑤ 收件箱云端读取 60 秒节流，本地写入后乐观渲染不回读，消除竞态。
-     ⑥ 软刷新指纹补上 reportContents/reportTemplates/收件箱/长期完成度。
-     ⑦ 月报页点「生成周报草稿」自动切回周报。
-     ⑧ 两个 1 秒定时器合并为一个，仅在文本变化时写 DOM。
-     ⑨ 输入中自动重绘保留 contenteditable 字段的焦点与选区（按 data-field）。
-     ------------------------------------------------------------ -->
-<!-- v22.19-inbox-report-merge 2026-11-29
-     ① 收件箱「本周周报·五段式草稿」直接合并到「报告模板编辑器」：收件箱只在「记一笔」留入口按钮，
-        生成/编辑/导出/历史全部在编辑器内完成；共用 reportTemplates.weekly / reportContents.weekly
-        与 generateReportContent，不再有独立的周报卡片与重复实现。
-     ② 收件箱布局调整：记一笔 → 待转入任务 → 桌面看板任务 → 未完成原因分布（最下）。
-        generateReportContent 增补五段式字段识别（本周完成/关键进展/未完成与原因/下周三件事/卡点与求助）。
-     ------------------------------------------------------------ -->
-<!-- v22.18-longtask-every-workday 2026-11-29
-     ★ 长期任务不再受 endDate 限制：未完成任务从 startDate 起「每个工作日」自动排入上午/下午，
-       直到任务完成；当天有插单时仍按剩余容量自动压缩长期任务。两端同规则。
-     ------------------------------------------------------------ -->
-<!-- v22.17-sched-speed-and-longtasks 2026-11-29
-     ① 删除任务改为乐观删除：本地立即移除+即时重绘，云端墓碑/重排后台异步，按钮不再长时间转圈；
-     ② 左下角时间改为当前时间每秒刷新（原首次加载时间永久冻结）；
-     ③ 长期任务（任务分配里带 startDate/endDate 的未完成任务）按上午/下午剩余容量自动排入：
-        插单先占、长期填剩余，无插单则占满整个时段；休息日不自动排。
-     ④ 日历切换/首次打开加速：同范围 45 秒缓存 + stale-while-revalidate + 去重在飞请求；
-        修复日模式 days[6] 越界导致 endStr 错误。
-     ------------------------------------------------------------ -->
-<!-- ============================================================
-     v21.68-district-header-sticky-top  2026-11-03
-     修复辖区表头垂直滚动时跟着滚走（v21.67 引入的回归）。
-       · 根因：v21.67 的 #projectsCard th.district-header 规则（position:relative /
-         position:sticky 但无 top）覆盖了 .table-wrap th 的 position:sticky; top:0，
-         导致辖区表头失去垂直粘性，纵向滚动时滚走，而其它表头（预审/环评…）仍固定。
-       · 修法：district-header 未冻结=position:sticky;top:0（与其它表头一致，水平不固定）；
-         冻结=position:sticky;top:0;left:var(--district-left)（横纵都固定）。
-       · 版本戳 21.67 → 21.68 触发版本探测自动刷新。
-     ------------------------------------------------------------
-     v21.62-mobile-split  2026-10-30
-     修复「第二天打开工作台，数据是之前的旧数据，强制刷新(Ctrl+Shift+R)后才对」：
-       根因：Service Worker 的 fetch 处理器对所有 GET 请求都拦截，包括**跨域的 Supabase REST API
-       请求**。旧版 sw.js 的“其它静态资源”分支会 `caches.match(req)` 命中即返回、并 `cache.put` 把
-       响应写入 Cache API —— 于是 Supabase 的查询结果（projects/tasks/work_logs 等）被 SW 缓存。
-       普通打开走 SW，Supabase 查询直接命中 SW 缓存里的**旧数据**喂给页面 → 显示旧数据；
-       而 Ctrl+Shift+R 会**绕过 SW** 直连网络 + no-store → 拿到真最新数据。这与 v21.55 的
-       “必须强刷才见最新版”是同一类表象，但 v21.55 只修了 index.html 导航的 no-store，漏掉了
-       跨域数据请求也会被 SW 缓存这一层。
-       修复（仅 sw.js，1 处）：
-         ① fetch 处理器对**跨域请求**（url.origin !== 页面 origin，即 supabase.co）一律
-            `fetch(req,{cache:'no-store'})` 直连网络、**绝不缓存**，从根上杜绝旧数据被 SW 回放。
-            同域导航请求仍走 no-store 网络优先（保留离线 fallback 到 .）；同域静态资源保持缓存优先。
-         ② CACHE_NAME 升 v47，旧缓存(v46 及以前，含过期 Supabase 响应)在 activate 时清空。
-       说明：index.html 仅升 app-version(21.61→21.62) 触发版本探测自动刷新，使旧页面打开即重载新 SW。
-       纯 SW 缓存策略改动，不动任何业务/同步逻辑。
-     ------------------------------------------------------------
-     v21.61-node-task-sync  2026-10-28
-     修复「节点作为工作任务分配后，点击完成任务，对应的项目节点没有一并切到完成 /
-       过一会儿又变回未完成」：
-       根因：toggleTask 在完成关联任务时虽然把 node.status 改成 done（与 cycleNode 一致），
-       但其节点分支只调用 markProjectNodesEdited(p)（打时间受限的 _nodesAt，TTL 10 分钟），
-       漏掉 markModified(p)（打 _modAt）。mergeCloudStateBeforeUpload → mergeProjectNodes
-       的守卫顺序是 hasFreshNodesEdit（仅 10 分钟）再 hasPendingMod；超过 TTL 后的下一次
-       同步会走"云端为权威"分支，把本地刚置 done 的节点按云端陈旧值改回 progress/pending。
-       cycleNode 早已同时打两标记，此处对齐。
-       修复（1 处）：
-         ① toggleTask 节点分支补 markModified(p)（在完成态赋值之后），
-           使"任务完成→节点 done"带 _modAt，任何时刻的合并都以本地为准、不再回退。
-       说明：问题②"分配节点为任务时自动置进行中"此前已在 assignFromSelection 实现
-       （node.status='progress' + markModified(p)），本次一并纳入回归验证，确认其耐久。
-     ------------------------------------------------------------
-     v21.60-mobile-split  2026-10-28
-     修复「恢复（回退）到某个历史版本后，下一次同步又被云端最新版覆盖回去」：
-       根因：applySnapshotPayload 只会从「拉取前本地缓存 _localCache」回填 _modAt，
-       而旧快照绝大多数记录没有 _modAt（createSnapshot 创建时已剥离该标记）→ 恢复后
-       这些记录被当成"未改动"→ 下次 syncToSupabase → mergeCloudStateBeforeUpload 走
-       "本地无 _modAt → 以云端为准"分支，把刚恢复的旧版本整体覆盖回云端最新版；
-       且 mergeProjectNodes 只认 hasFreshNodesEdit、不认 hasPendingMod → 节点/项目状态
-       也被云端顶回最新 → 用户看到"恢复为之前某个版本后，下一次同步又把它覆盖成最新的"。
-       修复（共 3 处）：
-         ① 新增 markAllRestoredAsModified()：restoreSnapshotById / restoreLatestSnapshot
-            恢复旧版本后，给全部恢复出来的项目(全桶)/任务/日志打 _modAt + 置 _pendingUpload
-            + 立即 syncToSupabase(true) 推送并生成新快照，使恢复版本成为"最新"。
-         ② mergeProjectNodes 增加 hasPendingMod 守卫：本机刚恢复/改过的项目节点与整体状态
-            以本地为准，不再被云端最新版覆盖回去。
-         ③ 头部注释 / app-version：21.59 → 21.60。
-
-     v21.59-mobile-split  2026-10-28  ★ 上一稿
-    修复「搁置的项目上传成功后跳回之前正常的状态；点击完成的任务又变回未完成状态」：
-      云端取证（projects 表 83 行 / tasks 表 12 行 / snapshots 表 68 份）确认是**同一个根因**：
-      ① projects 表 83 行的 updated_at **全部是同一毫秒**（2026-10-28T03:13:02.024+00:00）
-         → 证明每次上传都在**整表重写全部 83 行**（upsert onConflict:'id' 无条件覆盖每一行）。
-      ② tasks 表 12 行的 updated_at 全部停在 9 月（mapTask 不带该列）→ 任务完成态长期没写进过云端；
-         tasks.updated_at 与 projects.updated_at 都**不可信**，无法用于 last-writer-wins 判定。
-      ③ 快照表实证：id_213（永一纤维）的主表/搁置归属在同一分钟内**来回翻转 4 次**；
-         同时 tasks 数量在 10/11/12 之间抖动 → 有**多个浏览器实例**（电脑+手机+平板，
-         device 标识全是 'Mozilla/5.0 (Windows'）各自持有不同状态的 appData，
-         每 30 秒各自整表上传一次 → **最后写入者胜出**，互相把对方的"搁置""完成"覆盖回去。
-      ④ 症状对应：刚搁置的项目被另一实例用旧归属整表覆盖 → "跳回正常状态"；
-         刚勾选完成的任务被另一实例用 completed=false 整表覆盖 → "又变回未完成"。
-
-    修复（记录级增量上传 + 记录级裁决，共 8 处）：
-      改动1（新增 markModified / hasPendingMod / clearModMarks）：
-        任何本地修改（搁置/归档/终止/恢复/节点状态/任务完成/项目编辑）都给该记录打 _modAt 时间戳，
-        语义 = "本机改过、尚未被云端确认"。_modAt 只存 localStorage，不进云端表。
-      改动2（syncToSupabase 的 projects/tasks 构造）：改为**增量上传** ——
-        只上传带 _modAt 的行 + 云端尚不存在的新行。**未改动的行根本不发出去**，
-        从根上杜绝"陈旧副本整表覆盖云端新状态"。同时修正 projectIds 改用全量 id（否则
-        tasks/workLogs 会被误过滤出上传批次）。
-      改动3（mergeCloudStateBeforeUpload）：新增**归属裁决** ——
-        本地未改动的行若云端说它已归档/搁置/终止，则把本地归位到对应桶；
-        本地带 _modAt 的行则本地赢，不被云端旧归属覆盖。任务完成态同理。
-      改动4（新增 capturePendingMods / restorePendingMods）：拉取**前**捕获本机待上传的行，
-        拉取**后**回填 —— 云端重建 projects/tasks 时整体替换本地，会把本机刚做的改动冲掉，
-        这是"保存后跳回"的直接原因。回填保留归属桶与字段值。
-      改动5（applySnapshotPayload）：快照整体覆盖会抹掉 _modAt 标记与 _modAtPending，
-        从拉取前的本地缓存 _localCache 取回（与 v21.52/v21.58 的 workLogs/reportCommission 同构）。
-      改动6（createSnapshot）：快照剥离 _modAt / _modAtPending —— 它们是"本机待上传"标记，
-        不应让别的设备误以为自己有待上传改动。
-      改动7（上传成功后）：统一清除 _modAt 与 _modAtPending（与 clearDoneEdits 同一时机）。
-      改动8（头部注释 / app-version）：21.58 → 21.59。
-
-    验证：node --check 通过；抽取线上真实函数跑回归 **23/23 PASS**（覆盖搁置回填、
-    任务完成回填、归属裁决双向、未改动行以云端为准、TTL 过期、上传后清标记等）。
-
-     v21.58-mobile-split  2026-10-20
-    修复「工作日志界面新增日志，显示上传成功后却消失；Ctrl+Shift+R 强制刷新后又出现」：
-      云端取证（work_logs 表 44 条 / snapshots 表 61 份快照）确认四层叠加根因：
-      ① 快照整体覆盖 workLogs：applySnapshotPayload 里 `Object.keys(payload).forEach(k => appData[k]=payload[k])`
-         把本地 workLogs 整体换成快照的（旧快照里没有刚新增的日志）→ 新日志被抹掉。
-         v21.52 只给 reportCommission 做了"本地优先"合并保护，workLogs 漏了。
-      ② id 计数器高水位回退 → 新 id 撞上云端已占用 id → upsert(onConflict:'id') 直接覆盖那条记录。
-         云端实测 _idCounter 在 2919→2918→2911→2909 之间反复回退；且 id_2910 只在快照里、
-         id_mvhwutpxft 只在表里 —— 两边各缺一半，getNextId() 只扫本地，看不见云端独有的高位 id。
-      ③ 快照分支的顺序缺陷：合并云端 work_logs 发生在 applySnapshotPayload 内部算 maxId **之后**，
-         云端独有的高位 id 那时还没并进来 → 计数器漏算。
-      ④ 假成功：work_logs 整批 upsert 失败后降级逐条，但 `if (ok.length>0) continue;` 把失败行静默吞掉
-         → 界面弹"✅ 已同步"而实际没进云端 → 下次拉取被旧快照覆盖 → 用户看到的"消失"。
-      修复：
-        a) applySnapshotPayload：合并快照后保留「本地有而快照没有」的日志（本地优先，与 reportCommission 同语义）。
-        b) 抽出 _refreshIdCounterHighWater() 统一计算 id 计数器高水位（快照/分表两分支共用），
-           并把「拉取前本地缓存的计数器」纳入，只增不减。
-        c) 快照分支在 mergeWorkLogsFromCloud 之后补调 _refreshIdCounterHighWater()（修顺序缺陷）。
-        d) getNextId() 扫描范围加上墓碑 id（_deletedProjectIds/_deletedTaskIds/_deletedWorkLogIds），
-           已删除的 id 不再被复用。
-        e) mergeWorkLogsFromCloud：云端行也检查墓碑（原来只检查本地行）→ 已删除的日志不会被云端"复活"。
-        f) 上传链路：work_logs 整批失败降级逐条后，失败行再"置空 project_id"二次重试；仍失败的记入
-           _failedWorkLogIds 并置 hasError（如实报失败，不再静默吞掉）；上传结束后统一回查云端确认落库，
-           缺失的单条补写。addWorkLog 上传后回查该 id 是否真在云端表里，据实提示成功/失败。
-      纯数据一致性/同步逻辑改动，不动界面、不动排序、不动结算与报告逻辑。
-v21.57-mobile-split  2026-10-20
-    线上 v21.57 增量（节假日云端托管 + 自动刷新会话护栏），本版以其为基准继续修补。
-v21.56-mobile-split  2026-10-20
-    修复「结算管理类型筛选（如排污登记）后，执行报告/环保脸谱数据填报行仍显示」：
-      根因：renderSettlement 的类型筛选（typeFilter → templateId）只作用于普通项目 allProjects，
-        数据填报行 reportRows 只应用了公司搜索过滤，未应用类型/日期筛选。
-      修复：reportRows 构造时追加过滤——
-        a) 类型：按「模板名 == 填报类型名」匹配。选「排污登记」时执行报告/环保脸谱行全部隐藏；
-           若模板列表建了「执行报告」「环保脸谱」同名模板，选中时对应填报行正确显示。
-        b) 日期：填报行完成日期口径 `${year}-12-31`，与普通项目 doneDate 同规则过滤起止。
-      统计摘要（项目数/总提成/已结算/待结算）随过滤结果自动联动。
-      移动端结算卡片走同一 allProjects，自动跟随。
-v21.55-mobile-split  2026-10-19
-    修复「每次打开都必须 Ctrl+Shift+R 才能看到最新版」：
-      根因：sw.js 导航请求用 fetch(req,{cache:'reload'})，该模式遇服务器 304 Not Modified
-        时浏览器会沿用 HTTP 缓存里的旧 index.html 副本（之前打开时缓存的版本），
-        普通打开永远拿到旧页面，只有强刷（无条件请求）才拿新的。
-      改动1（sw.js，缓存名升 v45）：导航/带 _= 参数的请求改为 fetch(req,{cache:'no-store'})，
-        真正绕过 HTTP 缓存；去掉旧的 cache.put 离线缓存（避免旧副本被回退），离线才 fallback 到 .。
-      改动2（index.html）：新增 <meta name="app-version" content="21.55"> 版本戳；
-        页面末尾加版本探测脚本，每次打开用 index.html?_=时间戳（Fastly 按完整 URL 缓存，
-        随机参数回源拿最新）拉回文本，比对 app-version，不一致则 location.reload(true) 自动刷新。
-      双保险：no-store 导航保底拿最新 + 版本戳探测在缓存仍命中旧版时自动 reload。
-v21.54-mobile-split  2026-10-16
-    项目节点完成计入周报/月报「本周/本月工作内容」：
-      背景：用户直接在项目卡片/详情里点击节点完成（未走「任务分配」生成 task），希望该完成节点
-        能出现在周报/月报的「本周工作内容」「本月工作内容」里。
-      改动1（数据结构）：节点完成时记录 completedDate。
-        completeAllNodes：批量完成节点时给每个节点写 completedDate = today。
-        cycleNode：单点切换节点到 done 时写 completedDate；从 done 切回其他状态时清空。
-        已有关联 task 的同步逻辑保持不变。
-      改动2（报告生成）：generateReportContent 的「本周工作内容」「本月工作内容」在原有
-        allTasks 筛选基础上，追加遍历 activeProjects 的 nodes，筛选「status==='done' 且
-        completedDate 落在本周/本月范围内」的节点；若该节点已有关联 task 且 task 已计入列表，
-        则跳过避免重复。
-      向后兼容：旧节点无 completedDate 不会计入（无法判断完成日期），新完成节点正常计入。
-      纯节点/报告生成逻辑改动，不动同步、不动排序。
-v21.53-mobile-split  2026-10-14
-    修复「周报周期显示 10 月，本周工作内容却显示 9 月的任务」：
-      根因：reportContents 会缓存每个字段的生成内容。用户上次生成周报时，「本周工作内容」被写成
-        2026-09-14 ~ 2026-09-20 的文本。之后进入报告模板再点「刷新预览」，预览逻辑先读缓存
-        contents[f]，只要缓存非空就直接使用，不再调用 generateReportContent 重新按当前日期计算。
-        而报告周期（reportPeriod）是在 previewReportFromEditor 里实时算的，所以显示正确，
-        字段内容却停留在旧缓存。
-      修复：previewReportFromEditor 刷新预览时，对「项目概况/完成进度/工作日志/本周工作内容/
-        本月工作内容/下周计划/下月计划/存在问题/风险/阻碍/逾期」等数据驱动字段，强制忽略缓存、
-        重新生成。手动编辑类字段（不在列表内）仍保留缓存，避免误覆盖。
-      纯报告预览逻辑改动，不动数据结构、不动排序、不动同步。
-v21.52-mobile-split  2026-10-12
-    修复「数据填报勾选结清后，再次同步就被清掉」：
-      根因1（快照覆盖）：reportCommission 只存在于快照 payload 与 localStorage、没有独立表。
-        v21.50 才新增 settled{`${type}|${公司}|${年份}`:{paid,paidDate,note}} 映射，早于 v21.50 生成的
-        旧快照里 reportCommission 只有 defaultAmount/perCompany/settledYears。
-        applySnapshotPayload 对快照字段是整体覆盖 → 旧快照一应用，所有勾选的结清被静默清空。
-      根因2（兜底源错误）：applySnapshotPayload 缺字段时用 appData[key] 兜底，但 loadData() 首次启动
-        的顺序是先 loadFromSupabase()、之后才读 localStorage，此刻 appData 还是初始默认值
-        （reportCommission 无 settled 桶）→ 兜底值再经 localStorage.setItem 落盘，把刚勾选的结清永久抹掉。
-      根因3（快照停滞）：startAutoSync 30s tick 发现 _pendingUpload 时调 syncToSupabase()（无快照标记），
-        只写分表就清掉 _pendingUpload，云端快照永不前进 → 每 30 秒都在拿同一份旧快照覆盖本地。
-      修复：① 新增 _mergeReportCommission —— settled/settledYears 按 key 并集、"true 不回退"
-        （本地已结清永远优先，快照里已有的 paid=false 保留）；perCompany/defaultAmount 快照优先、缺失补本地。
-        ② 新增 _localCacheValue —— 兜底与合并一律取自拉取前已落盘的本地缓存，而非启动瞬间的 appData。
-        ③ startAutoSync 的 _pendingUpload 分支改 syncToSupabase(true)，上传同时生成快照。
-        ④ 数据填报四个写入口（toggleReportInst / confirmReportDatePicker / saveReportSettlementEdit /
-           saveReportCommissionConfig）改 syncToSupabase(true)，结清状态才真正进云端快照。
-      纯同步/合并逻辑改动，不动数据结构、不动排序、不动渲染。
-v21.51-mobile-split  2026-10-10
-    结算管理排序：未结清的数据填报行排到所有普通项目之上，已结清的数据填报行排到最后
-      —— 截图反馈「平创/天鑫橡塑/花晓/三棉(📦归档+✅已结清)在上，乐亿达/晨合/海垦/创瑞/和泰
-         数据填报(📌待结清)在下」，未结清项应优先展示。
-      两处共用渲染器都改成同一顺序（跨公司前置，不再仅在公司组内前置）：
-        a) 桌面表格 IIFE：渲染顺序改为「未结清填报行 → 普通项目(未结+已结) → 已结清填报行」，
-           填报行渲染体提取为 _renderReportRow 复用。
-        b) 卡片模式 allProjects：同样的三段式全局分组，废弃原「按公司交错」拼接
-           （原口径会让较早公司的已结清项目压在较晚公司的待结清填报行之上）。
-      纯排序改动，不改数据结构、不改结算状态机、不改同步逻辑。
-     v21.50-mobile-split  2026-10-10
-     基于 v21.49-mobile-split 另存改写，原文件未改动。
-     ★ 结算管理表格中数据填报行的「分期/备注/操作」三列已与普通项目行完全一致：
-       分期列渲染 100% 单期 installment-item（复选框 + 100% + 结清日期，勾选=结清、点日期改结清日期），
-       备注列显示备注文本，操作列 ✎ 弹编辑弹窗（结清日期 + 备注）。
-       结清粒度细化为「类型+公司+年份」：appData.reportCommission.settled[`${type}|${公司}|${year}`]
-       = {paid,paidDate,note}；行级缺失时回退旧 settledYears[year]，历史已结清行不回退。
-       key 一律 data-key + this.dataset.key 传参，避免公司名特殊字符破坏 onclick。
-       旧 settleReportYear(y) 已无 UI 调用但保留。排序未变（未结清在前）。
-
-     v21.50 调整（专项：结算管理数据填报行的「分期 / 备注 / 操作」三列改为与普通项目行一致）：
-     · 分期列：不再显示"—"，改为渲染一个 100% 单期分期（复选框 + 100% + 结清日期），
-       结构与普通项目行的 installment-item 完全相同；勾选 = 结清，点击日期改结清日期。
-     · 备注列：不再显示"—"，改为显示该行的备注文本（可为空），与普通行渲染一致。
-     · 操作列：不再显示"结清"按钮，改为"✎"编辑结算按钮（点击弹出编辑弹窗：结清日期 + 备注）。
-     · 结清粒度由「按年」细化为「类型+公司+年份」一行一条：
-       新状态存 appData.reportCommission.settled[`${type}|${company}|${year}`] = {paid, paidDate, note}；
-       旧 settledYears 按年份的状态仍作为兜底读取（_reportIsSettled 先查行级、再查年份级），历史已结清行不会回退。
-     · 桌面表格与移动端 m-settle-card 双端同步改造；数据填报行仍按「未结清在前、已结清在后」排序。
-     · 新增函数：_reportSettleKey / _reportSettleState / _reportIsSettled / _reportSettleNote /
-       toggleReportInst / openReportDatePicker / confirmReportDatePicker /
-       editReportSettlement / saveReportSettlementEdit。
-     · key 一律经 data-key 属性传递（this.dataset.key），避免公司名含特殊字符破坏内联 onclick。
-
-     v21.49-mobile-split  2026-10-10
-     基于 v21.48-mobile-split 另存改写，原文件未改动。
-
-     v21.49 调整（专项：三处 UI 微调）：
-     · 数据填报页移除提成/合计显示（PC 端表格去掉"提成"列，移动端卡片去掉提成行，
-       底部合计移除），计算逻辑仍保留供结算管理使用。
-     · 工作日志输入框改小：PC/移动端高度分别由 150px/120px 改为 120px/100px，
-       并加 max-height:40vh，最多占页面一半。
-     · 结算管理数据填报行的"分期/备注/操作"列样式与普通项目行保持一致
-       （分期列居中对齐并设置 min-width:150px；未结算数据填报行仍优先于已结算显示）。
-     · 数据填报公司名输入由 onchange 整页重绘改为 oninput 即时写入 appData 并 saveData()
-       （onReportCompanyChange），避免改公司名后整页重绘把刚输入的内容回退。
-     · 纯 UI/输入行为改动，不动任何数据结构与同步逻辑。
-
-     v21.42-mobile-split  2026-09-26
-     基于 v21-mobile-split 另存改写，原文件未改动。
-
-     v21.42 调整（专项：云同步页「版本历史与恢复」改为可折叠，缩短页面）：
-     · 整卡改为 <details> 折叠面板，默认收起（summary=标题 + 展开/收起箭头）。
-     · 懒加载：首次展开才调 loadSnapshotListUI()（省一次云端快照索引请求）；
-       渲染时不再无条件拉取。恢复/清理后仍会即时刷新已加载的列表。
-     · 纯 UI 改动，不动任何同步/快照/口令门逻辑。
-
-     v21.41 新增（专项：应用内口令门 —— 进站验证 + 云端已验证设备管理）：
-     · 【新功能】进站先输口令：全局口令 SHA-256 哈希存 Supabase settings 表（key=gate_hash），
-       所有设备共用；输对的设备自动登记进 gate_devices（JSON 设备清单，同样存 settings），
-       此后一直免输，直到机主在「云同步 → 应用口令门」里移除该设备，才需重输口令。
-     · 组成（非侵入式，全部为新增代码 + 3 处小挂钩）：
-       ① <body> 开头：#gateLock 锁定层（默认隐藏）+ 同步预检小脚本
-          （本地缓存说"门已开且本机未验证"时立即显示，避免先闪出工作台内容）；
-       ② 主脚本末尾：gate* 模块（设备指纹、SHA-256、云端读写、复核 gateEvaluate、
-          解锁 gateTryUnlock、云同步页管理 renderGateManage/开启/改口令/关闭/移除设备/清空）；
-       ③ 启动钩子：window load 时 gateEvaluate()（与 loadData 并行，不阻塞数据加载）；
-       ④ 云同步页新增「🔐 应用口令门」卡片（renderCloudSync 末尾调 renderGateManage）。
-     · 关键行为：
-       - 云端权威：每次进站都查云端设备清单——被移除的设备即使本地缓存说"已验证"也会重新锁上；
-       - 离线回退：拉不到云端时按本地缓存（wb_gate_cache）放行/锁定，绝不把机主锁死在门外；
-         离线输对口令 → 本地记 pendingReg，联网后自动补登记；
-       - gate_devices 用"读-改-写"整体回写，防多台设备同时注册互相覆盖；
-       - 失败策略：口令门自身任何异常一律放行 + console.error（宁可漏防，绝不锁死）；
-       - 修改口令后已验证设备仍免输；要全员重新验证就再点「清空全部设备」；
-       - 忘记口令自救：Supabase SQL 执行 delete from settings where key like 'gate_%';
-     · 安全边界（必须如实告知）：这是**防偷窥 UI 层，不是加密**——anon key 本就随页面下发，
-       懂技术者可绕过 UI 直接读 Supabase；明文口令不落盘不上云（只存 SHA-256 哈希）。
-     · 本地缓存 key：wb_gate_device_id（设备指纹）、wb_gate_cache（{hash,verified,pendingReg,at}）。
-
-     v21.40-mobile-split  2026-09-17
-     基于 v21-mobile-split 另存改写，原文件未改动。
-
-     v21.40 调整（专项：移动端侧边栏抽屉宽度 → 占屏幕一半）：
-     · 【体验】抽屉原为固定 `width:280px; max-width:85vw`，在 390~414 宽的手机上
-       约占 68~72%，展开后几乎盖住整个内容区。改为**屏幕宽度的一半**。
-     · 修复（仅移动端媒体查询内 1 条规则）：
-       .sidebar{ left:-52vw; width:50vw; min-width:0; max-width:none }
-       —— **必须一并覆盖 base 的 `min-width:220px`**，否则窄屏下 50vw 会被撑回 220px
-          （360px 手机 → 220px 即 61%，达不到"一半"）。left 取 -52vw 保证收起时完全移出视野
-          （比宽度多留 2vw，避免阴影/圆角露出）。`.sidebar.open{left:0}` 不变。
-     · 验证：playwright + Edge 360/390/414 三档，实测抽屉宽 = 视口 50.0%，390 宽下
-       抽屉 195px、右侧露出 195px 内容；导航项「任务分配」「归档 55」等未换行溢出。
-
-     v21.39-mobile-split  2026-09-17
-     基于 v21-mobile-split 另存改写，原文件未改动。
-
-     v21.39 调整（专项：移动端「待分配」占比过大 → 上下各占一半）：
-     · 【体验】v21.38 让上下两区自然堆叠、整页滚动后，待分配卡片多时会把「已分配的任务」
-       顶到很下面（用户反馈：待分配占比太大）。改为：任务页卡片高度锁定在可视区内，
-       .top/.bottom 各 flex:1 平分（各占约一半），内容超出时各自内部滚动，整页不滚。
-     · 修复（仅移动端媒体查询 + 1 处 JS 内联样式，PC 端零改动）：
-       .card:has(.task-layout){min-height:0;overflow:hidden} → 锁高度、裁掉溢出；
-       .task-layout/.top/.bottom{flex:1 1 0;min-height:0} → 上下各半；
-       .top .m-task-cards{flex:1 1 0;min-height:0;overflow-y:auto} → 待分配列表内部滚动
-         （覆盖原 flex-shrink:0，这是 v21.38 重叠的元凶）；
-       .bottom .table-wrap{flex:1 1 0;max-height:none} → 已分配列表内部滚动；
-       JS：#taskTableWrap 的 maxHeight 由写死 '30vh' 改为 _isMobile ? 'none' : '30vh'，
-         否则 30vh 会压过 flex 平分、导致待分配仍明显大于已分配。
-     · 验证：playwright + Edge 真实渲染 390×844，实测 top 高 ≈ bottom 高（各约一半）、
-       topOverflowPx=0、无内容漫入；360/414 宽同样通过；PC 1440×900 回归不变。
-
-     v21.38 修复（专项：移动端「任务分配」待分配区与已分配区重叠）：
-     · 【P0 视觉重叠】移动端任务分配页，上方「待分配」项目卡片列表与下方「已分配的任务」
-       表格区域重合、表格内容被卡片盖住。根因：@media(max-width:768px) 里 .task-layout
-       仍是 display:flex;flex-direction:column，.top/.bottom 各 flex:1 平分有限高度；
-       而 .top 内的 .m-task-cards 是 flex-shrink:0（永不压缩）且 #taskGrid 移动端被设为
-       maxHeight:none + 不滚动 → 内容一旦变多，.top 内容溢出自身盒子（实测溢出 203px），
-       向下漫入 .bottom 区域造成视觉重叠。外层 .card{flex:1} 又限制了可分配高度，
-       使整页无法靠自然增高来消化内容。
-     · 修复（仅改移动端媒体查询内 4 行 CSS，PC 端零改动）：
-       .card:has(.task-layout){height:auto;flex:none} → 任务页卡片按内容自然增高；
-       .task-layout{display:block;height:auto;flex:none} → 取消上下 flex 平分；
-       .task-layout .top/.bottom{display:block;height:auto;flex:none} + .bottom{margin-top:12px}
-       → 上下自然堆叠、留出间隔，整页交由外层 .main-content(overflow-y:auto) 统一滚动。
-     · 验证：playwright + Edge 真实渲染 390×844 移动端视口，修复前 topOverflowPx=203 /
-       contentSpillsIntoBottom=true（复现重叠），修复后 topOverflowPx=0 /
-       contentSpillsIntoBottom=false；PC 1440×900 回归 topOverflowPx=0、上下仍等比平分；
-       _chk_js.js 0 语法错误。
-
-     v21.37 修复（专项：snapshots 表只增不减 → 加保留策略 + 手动清理）：
-     · 【隐患】实测 snapshots 表 24 天已 244 行 / payload 合计 23MB（单行约 99KB），
-       峰值单日 59 个。成因：scheduleAutoUpload() 的 2 秒防抖回调调 syncToSupabase(true)，
-       每次改动（勾任务/改项目/写日志）都会 insert 一整份快照；全文件只有 insert + 两处
-       select，无任何 delete/裁剪 → 约 1MB/天，Supabase 免费 500MB 约 1 年写满。
-     · B 保留策略：新增 SNAPSHOT_KEEP_RECENT=15 / SNAPSHOT_KEEP_DAYS=30 与
-       computeKeepSnapshotIds()（纯函数）+ fetchSnapshotIndex()（分页读索引）+ pruneSnapshots()。
-       createSnapshot() 在 insert 前先裁剪旧快照（尽力而为，裁剪失败不影响本次创建）。
-       规则**按设备分组**分别计算：① 每设备保留最近 15 个；② 近 30 天每天保留最新 1 个。
-       按设备分组保证任何设备都不会丢掉自己的"最近快照"（loadLatestSnapshot 优先取本设备最近
-       一条，保留下限 15 远大于 1 → 功能零风险）。带 _pruningSnapshots 重入锁防并发裁剪。
-     · C 清理按钮：「版本历史与恢复」卡片新增「🧹 清理历史快照」+ 快照总数/策略提示行。
-       点击先 dryRun 预览（显示总数 / 待删 / 保留数），确认后执行同一套 pruneSnapshots，
-       被删除的旧版本不可恢复。自动裁剪与手动清理共用同一函数，避免两处逻辑漂移。
-     · 权限：卡片建表 SQL 已含 `grant insert, select, delete on public.snapshots to anon`，
-       无需改 SQL。
-     · 验证：_chk_js.js 0 语法错误；_test_sync_scenes.js 全部通过；_test_v2127.py 全部通过；
-       保留策略算法用真实云端索引数据离线复算核对。
-
-     v21.36 修复（专项：跨设备日志不可见 / 网页补拉缺失）：
-     · 【P0 桌面写日志 → 网页「工作日志」不显示】经真实生产数据验证：桌面 submit_log 写入成功
-       （HTTP 201，work_logs 表确有该行，字段 date/type/project_id/content 齐全）；网页
-       mergeWorkLogsFromCloud 按 id 合并也保留全部云端行（快照分支与分表分支均已验证）。
-       真正缺口是「网页从不主动拉取」：
-       ① loadData 的 _autoPull = autoSyncEnabled || !_hasLocalData —— autoSync 关且本地有数据时
-          直接跳过 loadFromSupabase，只读 localStorage 缓存 → 浏览器「刷新」同样不拉取；
-       ② 「📤 上传」按钮 manualUpload 只上传、不拉取；
-       ③ 快照分支 work_logs 合并被 try/catch 静默吞掉，失败仍报「已同步」。
-     · 修复：loadData 新增 _needWorkLogPull = !_autoPull，在缓存恢复分支 return 前单独补拉
-       work_logs 并 merge + 落盘（只补日志，不动 projects/tasks 的「本地优先」模式）；
-       manualUpload 改为双向（上传成功后再 loadFromSupabase + renderPage）；
-       快照分支合并失败 console.warn → console.error，不再伪装成功。
-     · 验证：_chk_js.js 0 语法错误；_test_sync_scenes.js 全部通过；_test_v2127.py 全部通过。
-
-     v21.35 修复（专项：模板中心顺序保存）：
-     · 【P0 模板顺序保存后再次同步恢复原样】applyCloudSideTablesFromRes（快照分支）漏写
-       template_order 处理 → 走快照路径时模板顺序被云端 templates 表的主键顺序覆盖。
-       与非快照路径（loadFromSupabase 第 2334-2343 行）保持一致，应用 settings.template_order。
-     · 【顺带验证】company_order 已在该函数正确处理。
-     · 【P1 _dataVersion 数据污染】importData 将模块级 _dataVersion 设为数组 [] → 导出后污染。
-       已从删除列表移除。
-     · 【P0 item.id 存储型 XSS】viewReportHistory / viewReportDetail 中 item.id 裸插 onclick →
-       importData 导入恶意 JSON 可注入。改用 escAttr 转义（3 处）。
-     · 【P1 addReportField 重复字段】无去重检测 → 同名字段导致 querySelectorAll 覆盖。加检测。
-     · 【P1 importReportTemplate 无校验】type/fields/contents 无类型检查 → 可创建无效模板。
-       加 weekly/monthly 限制 + Array/object 校验。
-     · 【P2 tpl.tags[0] 空值】executeBatchImport / toggleProject 直接访问 tpl.tags[0] →
-       导入模板缺 tags 时 TypeError。加 (tpl.tags &&) 保护。
-     · 【P2 批量导入未同步结算】executeBatchImport 未调用 syncSettlementsWithProjects →
-       结算数据不更新。已补调用。
-     · 【P2 Blob URL 泄漏】exportData / exportReportTemplate 未 revoke → 长期内存泄漏。
-       已加 URL.revokeObjectURL。
-     · 【P1 批量导入标签缺失】executeBatchImport 存在性检查不含 tag → 同公司同模板不同标签被拒绝。
-       toggleProject 同问题。均已加 tag 维度。
-     · 【P1 导入内部字段污染】importData 未剥离墓碑/时间戳/版本号 → 跨设备导入后目标设备
-       继承源设备墓碑 → 上传时从云端删除目标设备独立创建的项目。已加内部字段剥离。
-       列表项已用 data-ckey 但编辑弹窗漏改。改用 data-ckey + getAttribute 安全模式。
-     · 【P1 公司云端复活】removeCompany 只记了项目墓碑，公司名本身无墓碑 → 上传只 upsert 不删行，
-       下次拉取用云端列表覆盖本地 → 公司"复活"。新增 _deletedCompanyNames 墓碑 + 上传删除 + 拉取过滤。
-     · 【P1 editSettlement 崩溃】v21.17 声明已修 inst.amount/inst.ratio 兜底但实际未落地。
-       旧分期记录缺 amount 字段时 toFixed 抛错 → 按钮静默无响应。加 ?? 0 兜底。
-     · 【P1 assignFromSelection 状态回退】无条件 node.status='progress'，已完成节点被误选时
-       done→progress 静默回退。加 done 检查跳过。
-     · 【P1 assignFromSelection 重复任务】同一节点可反复分配，产生多任务同 nodeIndex。
-       cycleNode/completeAllNodes 只 find 第一条。加已有未完成任务检查跳过。
-     · 【P1 日历完成日截断】completedDate 缺失时退到 todayStr，已完成任务长条跨月到当下。
-       改为缺失时不截断（用原结束日）。
-     · 【P1 统计口径不一致】柱图/折线用 p.status 判完成，饼图用 calcStatus(p.nodes)。
-       桌面看板只 PATCH nodes 不 PATCH status 时，同一项目同一页面出现两个相反数字。
-       统一为 calcStatus(nodes) || p.status === 'done'。
-     · 【P1 周起始日不一致】图表用周日(getDay()=0)为周起始，getWeekLabel 用周一。
-       周日完成任务在图表算"本周"、任务列表归"上周"。统一为周一，并加上周日上限。
-     · 【P2 提成模板负数比例】ratios 只过滤 NaN 不过滤负数。120,-20 总和 100 通过校验，
-       calcInstallmentAmounts 算出负金额。加 r >= 0 过滤。
-     · 【P1 XSS esc() 不转义引号】esc() 用 textContent→innerHTML 只转 & < >，不转引号。
-       公司名/标签名等用户数据放入 value="..." 属性时可注入新属性（如 X"onmouseover="alert(1)）。
-       已在 esc() 内统一补 &quot; 与 &#39; 转义，11+ 处调用点一次覆盖。
-     · 【P1 墓碑拉取侧不过滤 - 项目】_deletedProjectIds 在删除时记入，但云端拉取时（快照分支
-       + 分表分支）从不检查 → 云端删除失败的项目被下次同步复活。已在两处 filter 加墓碑排除。
-     · 【P1 墓碑拉取侧不过滤 - 任务】_deletedTaskIds 同上问题：safeAssignArray 覆盖本地前不
-       检查墓碑，reconcileTasksFromCloud 补回云端任务时也不检查。已在两处加墓碑过滤。
-     · 【P1 快照 payload 墓碑复活】applySnapshotPayload 合并了墓碑（local ∪ snapshot），
-       但合并后未用合并后的墓碑过滤 payload 数据 → 旧快照含已删项目/任务/日志时复活。
-       已补 projects/tasks/workLogs/archived/shelved/terminated 的墓碑过滤。
-     · 【P1 doneDate 时区回退】拉取快照/分表分支用 p.updated_at.split('T')[0] 取完成日期，
-       updated_at 为 UTC，本地 00:00–08:00 会退一天（如 09-12 02:00 本地 → 云端 09-11T18:00Z
-       → doneDate=09-11）。改为 fmtLocal(new Date(p.updated_at))，按本地时区取日期。
-     · 【P1 work_logs 未分页】快照分支合并云端日志用裸 select('*')（1000 行上限静默截断），
-       日志超千条时云端多出部分被丢弃。改为 fetchAllRows('work_logs') 分页拉全表。
-
-     v21.29 修复（专项：上传链路一致性 —— 改动标记清除时机）：
-     · 【P0 改动标记清除过早致双端回退】clearDoneEdits / clearNodesEdits 原本在
-       per-table 成功时即清除 _doneAt / _nodesAt。若本表成功、后续其它表失败使整批抛错，
-       标记已在内存中被清除但未落盘 → 重试时 hasFreshDoneEdit 为假，失去“本地新鲜改动优先”
-       保护，用户刚勾选/取消的完成态会被云端旧值或看板的相反操作静默顶回。
-       改为：仅当“全部表上传成功”后在成功分支统一清除，并立即 localStorage 落盘；
-       另补清 archived/shelved/terminated 的节点标记，避免重载后标记“复活”。
-
-     v21.28 修复（专项：双端协同复查 —— 补齐上传防线与分页盲区）：
-     · 【P1 nodes 无第二道防线】syncToSupabase 里任务完成态有独立的第二道防线
-       （mergeCloudStateBeforeUpload 失败被 catch 吞掉时兜底），但 projects.nodes
-       没有 —— 极端网络下网页会用陈旧 nodes 整行 upsert，把看板刚 PATCH 的节点
-       完成/取消顶回去。现抽取共享函数 mergeCloudProjectsIntoLocal，新增对称的
-       项目节点第二道防线（轻量列子集 id,nodes,status,done_date 再合并一次）。
-     · 【P1 合并与防线无分页】mergeCloudStateBeforeUpload 与任务防线原先直接
-       select('*')（1000 行上限静默截断），改用 fetchAllRows 分页 + 列裁剪。
-     v21.27 修复（专项：双端协同冲突 —— 工作台 ↔ 桌面看板互相覆盖）：
-     · 【P0 节点取消完成无效】mergeCloudStateBeforeUpload → mergeProjectNodes 只做
-       "云端 done → 本地 done"的单调合并，配合"已 done 项目不回退"，网页把节点
-       改回 progress/pending（cycleNode / 取消勾选）后，上传前合并又把节点改回 done
-       写回云端 → 用户操作被静默撤销。改为与 tasks 完全同构的双向合并
-       （云端为权威 + 本地新鲜改动优先），并新增 _nodesAt 改动标记（TTL 10 分钟）：
-       cycleNode / toggleTask / completeAllNodes / 分配任务 四处改节点时打标，
-       上传成功后清除，拉取时 capture/restore 回填。快照 payload 剔除 _nodesAt。
-     · 【P0 节点状态被快照回滚】applySnapshotPayload 与分表分支都会用云端行整体替换
-       appData.projects → 本地刚改、尚未上传的节点状态被抹掉。新增
-       capturePendingNodeEdits / restorePendingNodeEdits 在拉取前后保活。
-     · 【P0 项目状态自相矛盾】桌面看板只 PATCH projects.nodes 不写 status →
-       云端出现"status=done 但 nodes 未全完成"，网页显示已完成而进度条不满。
-       桌面侧已补 status/done_date 回写（并禁止覆盖 archived/shelved/terminated）。
-     · 【P1 完成日期漂移】mapProject 的 done_date 取 p.doneDate，为空就写 null；
-       而拉取侧在"status=done 且 done_date 空"时用 updated_at 兜底，网页每次上传都会
-       刷新 updated_at → 完成日期漂移成"最近一次上传日"（看板同样被污染）。
-       改为 status=done 时必定写出 done_date。
-     · 【P1 取消完成残留】toggleTask 取消最后一个任务后 p.doneDate 未清空
-       （与 cycleNode 行为不一致），结算页/月度统计仍按旧完成日期计入。
-     · 【P1 状态语义对齐】桌面 calc_status 对 [pending, progress] 混合节点判为 pending，
-       工作台判为 progress → 看板统计卡与工作台对不上。桌面已对齐网页 semantics。
-
-     v21.26 修复（全量代码审查第三批 + 剩余 P1/P2 全量清理）：
-     · 【P1 快照回滚】快照分支原先只合并 projects/tasks/workLogs，companies/templates/
-       settlements/data_reports/report_templates/commission_templates 直接取自快照 ——
-       云端期间有变更就会被回滚，随后 syncSettlementsWithProjects 还会把"云端有、快照没有"
-       的结算整条重建为未收款。现以云端表为权威重新合并（applyCloudSideTablesFromRes）。
-     · 【P1 并发】loadFromSupabase 无重入锁（并发拉取互相覆盖、先结束者提前解除
-       _disableAutoUpload → 半新半旧数据被推上云端）。新增 _loadingFromCloud 锁。
-     · 【P1 假成功】syncToSupabase 在 _uploading 时静默 return（调用方仍弹"✅ 已上传"）。
-       改为抛错，调用方按真实结果提示并可重试。
-     · 【P1 去重误删】上传/拉取去重键只含「公司+模板」，把「同公司同模板不同标签」的真实项目
-       当重复项 → 记入墓碑 → 云端行被物理删除。去重键补上 tag。
-     · 【P1 归档丢任务】归档/搁置/终止直接把任务从本地删掉，恢复项目时又分配新 id →
-       原任务 projectId 永久失配，日历与"已分配任务"再无任务。现归档前把任务快照存入
-       projectData，恢复时挂回（并对无备份的旧数据按旧 id 兜底认领）。
-     · 【P1 空数据覆盖】分表分支对 companies/templates/tasks/settlements/data_reports/
-       report_templates/commission_templates 直接赋云端空数组（RLS 拒绝即清空本地）。
-       新增 safeAssignArray() 空数据保护。
-     · 【P1 墓碑丢失】applySnapshotPayload 整体赋值会把本设备的 _deletedXxxIds 清空 →
-       已取消的项目/任务/日志复活。墓碑数组改为「本地 ∪ 快照」并集。
-     · 【P2 分页截断】select('*') 默认上限 1000 行，数据量大时被静默截断。
-       新增 fetchAllRows() 分页拉全表（projects/tasks/work_logs/settlements 等）。
-     · 【P2 分期尾差】各期金额分别四舍五入导致合计 ≠ 总提成。新增 calcInstallmentAmounts()，
-       尾差补到最后一个比例>0 的期上（0 占位期仍为 0）。
-     · 【P2 统计虚高】结算页"总提成/已结算"未过滤未完工项目。现只统计已完成项目。
-     · 【P2 索引错位】提成模板比例过滤掉了 0 占位期（50,0,50 → 2 期），
-       分期数变化导致已付状态按索引整体前移。改为保留 0 占位。
-     · 【P2 周标签跨年】getWeekLabel 不含年份，两年同一周标签完全相同。标签补年份。
-     · 【P2 完成日残留】取消节点完成后未清 p.doneDate，结算页仍按旧完成日期显示。
-     · 【P2 移动端静默失效】移动端项目卡片缺 data-company，updateTagByCard /
-       toggleMProjTypeByCard 直接 return（改标签/勾选类型完全无反应）。卡片补 data-company，
-       内联 onclick 里的公司名改为 this 传递。
-     · 【P2 XSS/取错值】标签与模板名未转义写入 <option value>；提成模板 key 裸插内联 JS；
-       移动端卡片 onclick 拼公司名。全部改为 escAttr 转义 + data-* 承载。
-     · 【P2 导入白屏】importData 整体替换 appData 且不补结构，导入旧备份后进页面即崩。
-       新增结构补全与类型兜底。
-     · 【P2 性能】getProjectName 每次全量重建项目数组（日志多时 O(n²)）。改为按数据版本
-       缓存索引（saveData 递增 _dataVersion 失效）。
-     · 【P2 重复定义】closeModal 在文件里定义两次，改错位置会静默失效。已去重。
-     · 【P2 缓存写失败】saveData 的 setItem 无 try，配额写满会打断调用链。已加 try。
-     · 【P2 快照互串】loadLatestSnapshot 只取全局最新，多设备会互相套用对方快照。
-       改为优先取本设备快照，没有再回退全局最新。
-     · 【P2 列自适应】tasks.completed_date 若云端已加列则一并上传（先探测，缺列自动不携带）。
-     · 【P2 取消语义】同公司同模板多项目（标签不同）时"取消勾选"二义，改为提示到总表按标签处理。
-
-     v21.25 修复（全量代码审查第二批）：
-     · 【P0 存储型 XSS】报告模板的 contenteditable 内容原样以 innerHTML 存进
-       appData.reportContents / reportHistory 并随快照进云端 —— 粘贴 <img src=x onerror=...>
-       后任何设备打开「📚 历史」都会执行任意 JS。现改为：输入统一存 textContent(innerText)；
-       渲染统一走 reportContentToSafeHtml()（DOMParser 惰性解析 → 纯文本 + <br> 后重新转义）。
-       历史里已存的 HTML 内容同样被安全显示，不再有执行风险。
-     · 【P1 金额被清零】syncSettlementsWithProjects 里"缺提成模板"与"模板金额为 0"都退化成
-       {total:0, ratios:[]}，导致删除提成模板后，已有结算的已付分期被整条重建为空、
-       settledAmount 归零（历史收款凭空消失）。现区分 cfgMissing：缺配置时只同步
-       项目名/标签/完成日期，绝不动 totalCommission / installments / settledAmount。
-     · 【P1 取消完成无效】上传前的云端完成态合并只做"false→true"单向 OR，网页端把任务勾掉
-       后又被云端 true 顶回来。现新增本地改动标记 _doneAt（仅本地、TTL 10 分钟）：
-       有新鲜本地改动时以本地为准（允许 false 覆盖云端 true），否则以云端为权威双向同步；
-       上传成功即清除标记；拉取时先 capture/restore，避免一次拉取把用户刚做的改动静默回滚。
-     · 快照 payload 会剔除 _doneAt（避免别的设备误判自己有待上传改动）。
-
-     v21.24 修复（全量代码审查第一批：日期时区 / id 计数 / XSS / 渲染容错）：
-     · 【P0 日期偏移】toISOString() 走 UTC，在 UTC+8 下所有"今天"在 00:00-08:00 会被记成
-       前一天；`new Date(y,m,1).toISOString()` 取月首更是 100% 退一天（09-01 → 08-31），
-       导致"本月/下月"分配任务、完成日、归档日、日志日期、结算期全部错位。新增
-       fmtLocal()/fmtLocalYM() 本地日期函数，全站 46 处 toISOString().split('T')[0] 已替换。
-     · 【P0 id 回退】applySnapshotPayload / 分表拉取里 `appData._idCounter = maxId` 改为
-       Math.max(旧值, maxId) 只增不减 —— 快照越旧值越小，回退后会复用云端已占用的 id，
-       upsert 按 conflict:'id' 会顶掉别人的行（历史"第二个任务替换第一个"同源漏洞）。
-     · 【P0 XSS】PC 项目总表把公司名裸插进内联 onchange（含 ' 截断 JS、含 " 闭合属性可注入）。
-       改为 data-company + data-tid 读值，事件与数据分离；新增 escAttr() 转义属性引号。
-     · 【P1 渲染容错】renderPage 加统一 try-catch，任一页面渲染抛错（如某条日志 date 为空
-       触发 localeCompare 报错）不再让"点菜单没反应"，改为渲染可见错误提示。
-     · 加固 workLogs / 项目总表的 localeCompare 排序，date/company 为空不再抛错。
-
-     v21.23 追加修复（用户 9-12 反馈：保存工作日志后显示同步成功，但再添加日志时之前的日志消失）：
-     · 【P0 数据丢失】拉取工作日志原为 `appData.workLogs = 云端.map(...)` 整体覆盖。只要本次
-       上传没把新日志写进云端（上传失败/仍在防抖/整批被外键拒绝），下一次拉取就用云端旧数据
-       把本地新日志整批抹掉。改为 mergeWorkLogsFromCloud() 按 id 合并：云端有→采用云端版本；
-       本地有而云端没有→保留本地（多为未上传成功的新日志）；云端返回空而本地非空→判定为查询
-       异常，保留本地不丢数据。快照分支与分表分支两处均已替换。
-     · 【P0 上传整批失败】PostgREST 的 upsert 是整批事务：只要有一条日志的 project_id 违反
-       work_logs_project_id_fkey（实测 409 insert or update ... violates foreign key constraint），
-       整批日志都写不进去。现新增 upsertRowsOneByOne() 降级重试——批量失败后退化为逐条写入，
-       能写多少写多少，坏记录单独报错，不再拖垮整批。
-     · 【P1 静默丢弃】上传前原本把"关联项目不在主表"的日志直接 filter 掉，该日志永远同步不上。
-       改为把 project_id 置 null 后上传，内容一个字不丢且必定能写进云端（并打印告警）。
-     · 【P1 假成功提示】addWorkLog 无条件弹"日志已保存并同步"，实际同步还在后台且可能失败。
-       改为：先本地落盘 → 显式 syncToSupabase() → 按真实结果二次提示成功/失败原因。
-     · 【P1 草稿丢失】选择/取消关联项目、自动同步刷新都会重建整个日志卡片 DOM，导致用户已输入
-       未保存的正文被清空。新增 _captureLogDraft/_restoreLogDraft/safeRenderPage：重绘前后保住
-       草稿，并恢复原焦点与 TEXTAREA 光标位置。
-     · 【P1 必须强刷】startAutoSync 原为"检测到正在输入就跳过 renderPage"，用户停在输入框时
-       自动同步拉到了新数据也刷不出来，只能 Ctrl+Shift+R。改用 safeRenderPage 后照常刷新且
-       不打断输入，连带解决"数据更新必须手动强刷"的问题。
-
-
-     v21.16 追加修复（用户 9-9 截图反馈：移动端日历视图右侧两处溢出）：
-     · 根因：.cal-card / .cal-toolbar / .fc-calendar-container 在移动端 flex 链路上
-       min-width:auto，被日历表格/工具栏子元素撑宽，导致卡片整体超出视口右侧，
-       出现白条/可横向滚动。
-     · 修复：移动端给 .cal-card / .cal-toolbar / .fc-calendar-container 加 min-width:0、
-       width/max-width:100%、box-sizing:border-box；覆盖 #calCompanyFilter 的 inline width
-       让其参与 flex 收缩；给 FullCalendar 表格加 table-layout:fixed 并允许事件标题换行，
-       防止表格内容撑破容器；.fc-calendar-container 保留 overflow-x:auto 作为最后防线。
-
-     v21.17 代码核查修复（用户要求"再核查所有代码"：静态分析 + 双 Agent 分模块审查 + 人工验证）：
-     · 【P1 数据丢失】项目总表公司拖拽：类型筛选激活时隐藏公司不渲染 <tr>，原 onEnd 直接
-       appData.companies = newOrder 会永久删除隐藏公司。改为以原数组为基准仅重排可见公司，
-       隐藏公司保持原相对顺序。
-     · 【P1 崩溃】移动端项目总表：公司名含 ' / " 时，内联 onclick 字符串被引号截断且 id 不一致
-       导致卡片点不开/报错。改为用循环索引作稳定 id，公司名存 data-company，事件从 dataset 读取。
-     · 【P0/P1 崩溃】syncSettlementsWithProjects 假设 installments/ratios 必存在，legacy/导入/手动
-       结算记录缺字段会整页白屏。已对所有 installments/ratios 访问加 || [] 兜底。
-     · 【P1 崩溃】editSettlement 渲染旧分期记录时 inst.amount/inst.ratio 可能缺失导致 toFixed 抛错，
-       已加 (inst.amount||0)/(inst.ratio||0) 兜底。
-     · 【P2 隐患】getNextId 及三处 id 计数器原不含 archived/shelved/terminated 的 projectData.id，
-       恢复归档可能生成碰撞 id 被云端 upsert 覆盖。现已一并纳入扫描。
-     · 【P2 隐患】初始化 loadData 读开关用 JSON.parse 无保护，localStorage 损坏会白屏。已加 try-catch。
-
-     v21.20 追加修复（用户 9-11 反馈：桌面看板勾选完成，网页自动上传把完成态覆盖回未完成）：
-     · 【P0 崩溃】syncToSupabase 上传 settlements 时按 project_id dedupe，但 pkey(id) 仍要求唯一。
-       历史数据可能存在"两个不同 project_id 的 settlement 恰好 id 相同"（旧 getNextId 未扫
-       描归档/搁置/终止项目时生成碰撞 id），导致 `duplicate key value violates unique constraint
-       "settlements_pkey"` 整批 409 失败。本版在 syncToSupabase 与 syncSettlementsWithProjects
-       两端都补一道按 id 去重（_manual=true 优先），确保 settlementsData 上传前无重复 pkey。
-     · 【P0 根因】getNextId 扫描范围漏掉 archived/shelved/terminated 里的 projectData.id，
-       导致 _idCounter 偏小，新生成的 settlement id 与归档项目 id 撞车。v21.19 改为显式
-       提取 projectData 后再扫描，彻底消除 id 碰撞源头。
-     · 【P1 多实例警告】initSupabase 每次刷新都新建 supabase-js GoTrueClient，触发
-       `Multiple GoTrueClient instances detected` 警告，并可能在同一 storage key 下产生
-       并发未定义行为。v21.19 加守卫：已存在有效 client 直接复用。
-     · 【P1 PWA 图标 404】manifest.json 引用的 icon-192.png/icon-512.png 从未部署，
-       浏览器控制台报 GET 404。已生成 #1a3a5c 主题色 + 白色"工"字的 192/512 PNG。
-     · renderHome"今天要处理"：原 _moreCount 只算"有日期任务"超出 6 条的部分，把"无日期但重要"
-       任务吞掉——列表显示 6 条但"+N 更多"少算。改为以 slice 前的候选数组为基准，_moreCount =
-       _todayCandidates.length - _todayList.length，让无日期任务超过 6 条的部分也正确计入。
-     · editLog 弹窗的 ✕ 关闭按钮原 HTML 里没绑 onclick（确认了 Agent 报告是真的），只能靠取消
-       按钮/背景关闭。给 button 加 id="editLogCloseBtn" 并在 createModal 后追加 addEventListener 关闭。
-
-     v21.22 追加修复（用户 9-11 反馈：桌面看板勾选完成，网页工作台不显示完成）：
-     · 【P0 数据滞后】根因：loadFromSupabase 快照分支里"项目合并 + 去重 + 任务重建"全包在同一个
-       try/catch(e3) 中。若项目/去重任一环节抛错，异常被 e3 静默吞掉并直接 return，导致任务重建
-       （appData.tasks = pfTasks 即云端 true）被跳过，appData.tasks 停留在陈旧快照的 completed=false，
-       网页"已分配的任务 / 今日待办"迟迟不显示完成——而云端 tasks 表其实早已是 true。
-     · 修复：新增 reconcileTasksFromCloud(cloudTasks) 单调合并函数（云端 completed=true 时本地必为 true，
-       绝不回退，并补回云端有而本地缺失的任务行）；在快照分支与旧版分表分支两处"合并完 / 落盘前"
-       无条件调用，且独立 try/catch 包裹。无论上方合并是否异常，任务完成态都由云端 tasks 表兜底修正。
-     · 效果：桌面看板勾选完成 → 云端 tasks.completed=true → 网页任意一次同步/刷新后必显示 ✅完成。
-
-     v21.20 追加修复（用户 9-11 反馈：桌面看板勾选完成，网页自动上传把完成态覆盖回未完成）：
-     · 【P0 数据回退】根因：桌面看板勾选完成 → PATCH 云端 tasks.completed=true（成功）；但网页工作台
-       30s 自动上传时，syncToSupabase 开头的 mergeCloudStateBeforeUpload 一旦因网络/权限波动抛错会被
-       try/catch 静默吞掉，网页随即用本地陈旧 completed=false 把整行 upsert 回云端 → 云端变 false →
-       桌面看板自动同步（load_data 读 tasks 表）被还原成"未完成"，网页刷新也显示未完成（用户 1b 现象）。
-     · 修复：在 syncToSupabase 中把任务完成态改为"云端 OR 本地"的独立单调合并——merge 之后、映射上传前
-       再读一次云端 tasks(completed)，只要云端已是完成就强制本地 completed=true 并落地 localStorage，
-       从而网页自动上传绝不会把看板刚勾选的完成态回退。该合并独立于原 merge，即使原 merge 抛错也生效。
-     · 桌面端联动：_sync_task_to_cloud 的 tasks PATCH 现同时回写 completed_date，使网页侧能拿到完成日期，
-       避免日历/统计显示错位。
-
-     v21.15 追加修复（用户 9-9 截图反馈的 8 项移动端/PC 样式问题）：
-     · 任务分配 PC 顶部"周期"下拉框改成与按钮同高的圆角白底样式，消除默认浏览器 select 的
-       突兀风格。
-     · 移动端项目总表：把"新增/批量导入/颜色设置"按钮与"全部类型"下拉框合并到同一行，
-       避免下拉框独占一行。
-     · 移动端任务分配节点行距：根治"进行中"节点行距异常——给 .m-task-node-status.progress
-       重置 Bootstrap .progress 组件带来的 height/margin/overflow/box-shadow，使进行中/未开始
-       /已完成三态行高完全一致。
-     · 移动端工作日志："关联项目"下拉框与"日期"输入框合并为一行。
-     · 移动端结算管理：统计摘要四指标改为"两两一行"（2×2 网格）。
-     · 移动端结算筛选：搜索/类型/起止日期/筛选/清除改成真正单行不滑动，起止日期并为一个
-       组合 pill，点击两个独立 date 输入分别选择开始/结束日期。
-     · 移动端数据填报：把"+ 年"按钮与年份下拉框合并到同一行。
-     · 移动端报告模板编辑器：取消预览区 max-height 限制，让预览卡片撑满剩余高度，减少
-       底部空白。
-
-     v21.14 追加修复（用户 9-9 反馈的 8 项）：
-     · 工作日志：保存后默认取消关联项目（不再保留上次选择的项目）；支持编辑日期（当天
-       忘记写可补/改期，新增日期输入框 + editLog 弹窗双字段）。
-     · 移动端颜色设置不可用：弹窗内容长时底部"保存/取消"被挤出可视区。修复：操作按钮
-       区 position:sticky 固定在弹窗底部，始终可点。
-     · 任务分配项目卡片节点行距：统一 .m-task-node-row/(status/name) 的 min-height 与
-       line-height，消除"进行中"节点行距异常过大的问题。
-     · 日历事件颜色按任务全局序号轮换（不再按模板，避免连续任务同为红色）。
-     · 结算管理：筛选区(搜索/类型/日期/筛选/清除)单行紧凑横向可滚动；统计摘要
-       (项目数/总提成/已结算/待结算) 单行/两行自适应。
-     · 移动端项目看板筛选区：收紧搜索框宽度与下拉最大宽，消除单行溢出。
-
-     v21.13 追加修复（移动端 UI 紧凑化 + 任务 id 碰撞根治）：
-     · 【重要】连续两次分配任务后"第二个替换掉第一个"。根因：getNextId() 直接 _idCounter++，
-       若计数器被某条加载/快照路径置为 NaN 或低于实际最大值，会生成相同 id（如 id_NaN）；
-       云端 tasks 表按 conflict:'id' upsert，两条相同 id → 后者覆盖前者 → 只剩一条。
-       修复：getNextId() 从真实数据重算最大序号并防 NaN，彻底规避 id 碰撞。
-     · "今日要处理"标题被挤压只剩一半。根因：主内容区是有界高度 flex 列，today-todo-card
-       默认 flex-shrink:1 被压扁裁切。修复：移动端卡片组统一 flex-shrink:0，按内容撑开。
-     · 项目看板筛选区（类型/状态/搜索/新建）由两行合并为一行。
-     · 任务分配筛选取(全部类型/本周/分配任务/颜色设置)由两行合并为一行，全部类型不再占整行。
-     · 项目卡片展开的节点列表可滚动查看全部，不再被裁切。
-
-     v21.12 追加修复（数据一致性漏洞）：
-     · 【重要】看板修改节点状态后显示"同步成功"，但任务分配页对应节点状态不同步、
-       切回看板修改丢失（回滚）。根因：syncToSupabase 上传成功后无条件
-       await loadFromSupabase()，用云端旧数据/旧快照整体覆盖本地 appData，
-       把用户刚改的节点状态覆盖回去（任务分配页读的也是被覆盖后的 nodes，故显示旧状态）。
-     · 修复：上传成功后不再回读覆盖本地 appData（清除待上传标记 + 可选创建版本快照 +
-       更新状态）；需要"以云端为准"的拉取，统一由 manualSync()（手动同步）与
-       startAutoSync()（30s 定时同步）显式调用 loadFromSupabase()。
-     · 保证只朝单向"本地修改 → 云端"，杜绝"上传后再被云端/快照覆盖回滚"。
-
-     v21.11 追加修复：
-     · 移动端首页"今天要处理"标题加 line-height，防止视觉上被挤压截断。
-     · 移动端项目看板筛选/搜索/新建按钮压缩到 1~2 行（新建移入 m-filter-bar）。
-     · 移动端日历视图筛选下拉框改单行横排。
-     · 移动端日历容器从固定 58vh 改为自适应高度，FullCalendar 在窄屏用 height:'auto'
-       + fixedWeekCount:false，消除底部额外网格溢出。
-     · 已完成任务在日历上最多显示到完成日；缺失完成日时按今天截断，并从云端同步
-       完成状态时同步修正 endDate。
-
-     v21.10 追加修复：
-     · 日历视图月网格错乱（日期竖排成单列）：移除对 .fc-view/.fc-view-container/
-       .fc-day-grid-container/.fc-day-grid 的 display/height 覆写，避免破坏
-       FullCalendar 3 原生 table 布局；将 .fc-day-top 的 display:flex 改回
-       text-align:center，让日期在单元格内居中而不破坏单元格。
-
-     本次变更（仅 CSS，JS / DOM / 数据逻辑零改动）：
-     · 移动端显示逻辑与 PC 端分离重写：PC 端 = 基础样式（>768px 自然生效），
-       移动端 = 独立覆写层 @media (max-width:768px)，按 10 个分区组织：
-       骨架布局 / 导航 / 头部 / 卡片看板 / 表格 / 表单按钮 / 弹窗 / 日历 / 工具页 / 小屏
-     · 新增小屏补充层 @media (max-width:480px)
-     · 汉堡按钮改 44×44 触控区；侧边栏打开用纯 CSS box-shadow 9999px 模拟全屏遮罩
-       （不拦截点击，原「点外部关闭」逻辑照常工作，JS 未改）
-     · 输入框强制 16px 防 iOS 聚焦自动放大；按钮触控高度 30~44px
-     · 头部操作区改单行横滑并隐藏时钟腾空间；适配 iPhone 底部安全区
-     · 弹窗限高 92vh 防溢出；表格/筛选标签保留横滚滑动
-     冻结列（freeze-enabled）规则原样保留，未被移动层覆盖。
-
-     --- 2026-09-06 追加修复（云端缺失横幅根因）---
-     · 拉取云端项目时原来用白名单 p.status === 'active' || 'done' 过滤，
-       但工作台自己就把 p.status 维护为 pending/progress/done
-       （p.status = calcStatus(p.nodes)），上传也照实写这个值。
-       导致所有"未开始/进行中"项目在每次拉取后从本地消失，
-       反复触发 v2 的"云端缺失"横幅。
-     · 修复：快照路径(约 939 行)与分表路径(约 1117 行)两处，
-       改为反向排除 archived/shelved/terminated（这三种由各自分支单独处理），
-       其余状态全部保留。
-     ============================================================ -->
-<!-- ============================================================
-     v2-fixed (fix_project_deletion_v2)  2026-08-24
-     修复：项目总表项目被云端同步反复删除的问题
-     · 移除上传时“云端多余项目”物理删除分支（防误删的核心）
-     · 任务删除改为墓碑机制（只删用户明确删除的任务）
-     · 上传部分失败时明确报错，不再伪装成功
-     · 拉取前预检云端数据，异常/为空时中止同步保留本地
-     · 同步后项目缺失检测 + 横幅警告 + 一键恢复同步前备份
-     基线：C:/Users/zty/Desktop/workbench-index.html（原文件未改动）
-     ============================================================ -->
+<!-- 【v22.49 断流自愈】完整性哨兵（置于文档最前，先于任何其它资源）
+     背景：GitHub Pages（Fastly 节点）会在传输途中随机掐断响应体，
+     实测同一 URL 取回长度在 15KB~965KB 间跳变，Content-Length 却始终是 986344。
+     后果：浏览器拿到半截 HTML → 解析中断 → 白屏/报错 →「网页打不开」。
+     判据：截断必发生在文件末尾，末尾标记未到达即判定断流。
+     动作：自动带随机参数重新拉取（最多自动重试 3 次、递增退避；仍不完整则停手并提示）→ 用户几乎无感自愈。
+     约束：哨兵必须极短、不依赖外部资源，否则它自己也会被截断；
+           END_MARK 必须动态拼接，避免脚本源码字面量污染 outerHTML 检测。 -->
+<script>
+(function () {
+  var END_MARK = '<!--' + 'WB-END-OF-FILE' + '-->';
+  var MAX_RETRY = 4;
+  var KEY = 'wb_trunc_retry';
+  function bump() {
+    try {
+      var n = parseInt(sessionStorage.getItem(KEY) || '0', 10) || 0;
+      if (n < MAX_RETRY) { n++; sessionStorage.setItem(KEY, String(n)); }
+      return n;
+    } catch (e) { return 0; }
+  }
+  function onComplete() {
+    var html = document.documentElement.outerHTML;
+    if (html.indexOf(END_MARK) >= 0) {
+      try { sessionStorage.removeItem(KEY); } catch (e) {}
+      return;
+    }
+    var n = bump();
+    if (n >= MAX_RETRY) {
+      try { sessionStorage.removeItem(KEY); } catch (e) {}
+      console.error('[v22.49] page truncated ' + n + ' times, giving up. Please check network and refresh manually.');
+      return;
+    }
+    var delay = 400 * n;
+    console.warn('[v22.49] truncated page detected (try ' + n + '), reload in ' + delay + 'ms');
+    setTimeout(function () {
+      location.replace(location.pathname + '?_wb_retry=' + Date.now());
+    }, delay);
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', function () { setTimeout(onComplete, 60); });
+  } else {
+    setTimeout(onComplete, 60);
+  }
+})();
+</script>
 <html lang="zh-CN" data-page-node-id="PhqhUO4Ud94VkHLhTTDtKV">
 <head data-page-node-id="NUCgOcPiTkOzjYdXAK03dz">
     <meta charset="UTF-8" data-page-node-id="WtK6r9hOVZ36IbrHb1vwGC">
@@ -952,7 +51,7 @@ v21.51-mobile-split  2026-10-10
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.48">
+    <meta name="app-version" content="22.49">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -14913,5 +14012,955 @@ function toggleFreeze(page) {
         } catch (e) {}
       })();
     </script>
+
+<!-- v22.49 2026-12-09 断流自愈：新增页面完整性哨兵（截断自动重试）；sw.js 导航请求加重试；为缩短首屏关键路径，把历史版本日志注释移到文末。 -->
+
+<!-- v22.48 2026-12-09
+     ★ A. Supabase egress 降量（邮件：2027-01-05 起执行 Fair Use，egress > 5.5GB）：
+        ① loadLatestSnapshot 改「先探测后拉取」：先只查 id/created_at，指纹一致就不读 ~120KB payload；
+           显式「恢复最新版本」用 force=true 强制拉取。
+        ② 后台标签页停止轮询（document.hidden），回前台补一次；③ 同步周期 30s → 60s。
+     ★ B. 节点流水线滚动推进：
+        ① cycleNode 完成节点后自动带出紧邻下一节点为任务（开关默认开，只带一个，复用 nodeIndex 防重）；
+        ② 节点/任务加 est_min（模板节点有默认值，首页可改），排程(_slotsLongAlloc)按估时分配分钟；
+        ③ 收件箱可把插单标记成「项目附加节点」（nodeIndex=-1），挂在项目下但不改模板节点、不计入进度。
+     所有新行为可用开关关闭；旧数据无字段时走原有逻辑。
+-->
+<!-- v22.47 2026-12-08
+     ★ 修复「收件箱 → 待转入任务」里改完内容不保存。
+     【根因①】该行的按钮只有「转入安排」「删除」，没有「保存」——保存函数 saveInboxFields()
+        从 v22.16 起就写了，却从未被任何按钮调用（孤儿函数）。改完字段点哪儿都不会写回收件箱；
+        而任何一次重绘（切页、60 秒云端回读）都会用存储里的旧值覆盖输入框 → 编辑内容凭空消失。
+     【根因②】fetchInboxCloud 是「云端整份覆盖本地」：本机刚保存、云端 upsert 还没落库时，
+        下一次云端回读会把旧云端整份写回本地，把刚保存的编辑又冲掉。
+     本次修正：
+     ① inboxRowHtml 补「保存」按钮 → saveInboxFields(id)（与「桌面看板新增的任务」区一致）；
+     ② saveInboxFields 重写：拆出 _collectInboxFields（读+规范化）/ _persistInboxFields（落盘+上云）
+        / _syncInboxRowInputs（回写规范化值），云端没落库时如实提示，不静默假成功；
+     ③ 保存只回写本行输入框、不整块重绘列表 —— 免得冲掉其它行「正在输入还没保存」的内容；
+     ④ 收件箱项加 updatedAt；fetchInboxCloud 改为逐条按 updatedAt 合并（谁新用谁），
+        不再整份覆盖；本地更新的条目会补写回云端；
+     ⑤ 转入安排失败时先把该行编辑内容落盘，避免「白改一场」。
+     ★ 结算管理新增「状态」筛选：
+        按「🎨 结算状态颜色设置」的四态筛选 —— 未完成 / 已完成未结算 / 已完成部分结算 / 已完成全部结算；
+        判定口径与 getStatusColor（行底色）完全一致，PC 端与移动端筛选区都加了下拉，统计数字随之变化。
+        数据填报行只有「已完成未结算 / 已完成全部结算」两种（100% 单期，无部分结算）。
+     版本戳：app-version 22.46 → 22.47
+     ------------------------------------------------------------ -->
+<!-- v22.46 2026-12-08
+     ★ 修复 v22.44 回归：数据填报页与任务分配页顶部布局被破坏。
+     【复盘】v22.44 为实现「首页看板筛选栏拆两行」，把全局 .filter-pills 改成
+        flex-direction:column + gap:8px，但另外两处也复用同一 class 且直接放 span：
+        ① 数据填报页 tab 行（执行报告 / 环保脸谱）→ 变成纵向，"执行报告"被拉成整条深蓝大条；
+        ② 任务分配页 card-header 右侧类型筛选（全部/预审/环评…）→ 竖排成一列，
+           并因 .card-header 是 justify-content:space-between，标题被挤到窄条、按钮全堆到右侧。
+     本次：① .filter-pills 基础规则恢复横向（display:flex; gap:4px; flex-wrap:wrap）；
+        ② 新增 .filter-pills-stack（仅首页看板 PC 端用）保持两行布局不变；
+        ③ 首页看板容器改用 class="filter-pills filter-pills-stack"。
+        移动端走 m-filter-bar 分支，不受影响；筛选逻辑(setHF/setTF/switchReportTab)零改动。
+     版本戳：app-version 22.45 → 22.46
+     ------------------------------------------------------------ -->
+<!-- v22.45 2026-12-07
+     - 趋势图：maintainAspectRatio:false + wrap 限宽居中，不再靠左留白、比例接近2:1
+     - 热力图：wrap flex:1 撑满卡片 + 格子调大，垂直居中
+     - 看板恢复列内滚动（card/kanbanGrid flex:1 + min-height:0，列 overflow-y:auto），页面不再被撑长
+     - 基于 v22.44
+-->
+<!-- v22.44 2026-12-07
+     - PC端项目看板筛选栏拆两行：类型(全部/预审/环评/应急预案)一行，状态(全部/未开始/进行中/已完成)+搜索一行
+     - 仅 HTML 结构 + CSS，筛选逻辑(setHF)不变；移动端 m-filter-bar 不受影响
+     - 基于 v22.43
+-->
+<!-- v22.43 2026-12-07
+     - 看板列高随内容自然撑开（去掉 min-height:0 + flex:1 锁高），已完成列多卡片完整显示
+     - 两列等高用 grid stretch + 列 min-height:auto 实现
+     - 基于 v22.42（通栏 + cqw 等比缩放）
+-->
+<!-- v22.42 2026-12-07
+     - 响应式自适应：三区块去 max-width 限宽恢复通栏（全屏与其他页面匹配）
+     - 数据卡用容器查询 cqw，图表随卡片宽度等比缩放（任何显示比例观感一致）
+     - 看板取消内部滚动，内容自然撑开，已完成列多卡片完整显示
+     - 基于 v22.41
+-->
+<!-- v22.41 2026-12-07
+     - 修正限宽居中：加 width:100% 否则 flex column 下 margin:auto 会让区块收缩到内容宽度
+     - 看板列 min-height 320->380，完整容纳卡片含底部按钮
+     - 基于 v22.40
+-->
+<!-- v22.40 2026-12-07
+     - 欢迎条/数据卡/看板待办三区块统一 max-width:1440px 居中：超宽屏不再过宽、也不再右侧空
+     - 修复看板卡片被裁：.kanban-col 需 >= 卡片高度，给列足够 min-height（不再被 flex 压扁）
+     - 基于 v22.39，仅 CSS
+-->
+<!-- v22.39 2026-12-07
+     - 数据卡去掉 max-width:1600px，恢复通栏，超宽全屏右侧不再空
+     - 矮窗口紧凑模式：进一步压缩上方数据卡，看板改 min-height 自然撑开，卡片内容不再被裁
+     - 基于 v22.38，仅 CSS；配色/同步/排程/其他页面不动
+-->
+<!-- v22.38 2026-12-07
+     - 首页4个数据卡：图表放大、卡片限宽居中，比例贴近效果图（配色未改）
+     - 矮窗口(高<=820px)紧凑模式：一屏放下欢迎条/数据卡/看板待办，避免内容被裁
+     - 基于 v22.37 两列等高成果，不改同步/排程/其他页面
+-->
+<!-- v22.37 2026-12-07
+     ★ 首页看板/待办两列高度均衡（只改高度分配，配色不动）。
+     【复盘】v22.36 两列 align-items:start 且各自按内容高度 → 看板项目一多就比待办高，
+        右侧待办下方空一大片；内容少时两列都矮，页面底部也空。
+     本次：① grid 改 align-items:stretch + min-height:clamp(360px,52vh,620px)，两列等高并填满视口下部；
+        ② 看板区 flex:1 + min-height:0 + overflow-y:auto，移除 JS 写死的 45vh —— 项目再多也只在
+           卡片内滚动，不再把整行撑高，右侧待办始终等高；
+        ③ 待办列表 flex:1 内部滚动、底部快捷栏 flex-shrink:0 贴底；
+        ④ ≤1100px 单列时恢复自然高度（min-height:0 + 各自 max-height），不影响移动端。
+     版本戳：app-version 22.36 → 22.37（本次仅本地预览，暂不发布）。
+     ------------------------------------------------------------ -->
+<!-- v22.36 2026-12-07
+     ★ 首页布局按「F数据可视化」效果图重排（只改布局，不改配色）。
+     ① 新增顶部欢迎条 + 4 个统计卡（待完成 / 今日推进 / 本周完成 / 逾期）。
+     ② 新增 4 个数据可视化卡：任务完成率环形 / 项目状态分布环形 / 近 7 天完成趋势 / 任务热力（近 12 周）。
+     ③ 项目看板与今日待办改为左右并排（左看板 1.9fr、右待办 1fr）；移动端仍为待办在上单列堆叠。
+     ④ 所有新增样式沿用现有主题变量（--primary/#1a3a5c、--success、--warning、--danger、
+        --card、--border、--text、--text-secondary、--primary-bg-light、--radius、--shadow）；
+        图表色沿用现有色板 #f59e0b/#3b6df0/#10b981，热力图用主色 rgba 透明梯度，未引入新配色。
+     ⑤ 统计口径：完成任务日期取 completedDate，缺失时回退 planDate/dueDate（与 v22.25 收紧口径一致）。
+     版本戳：app-version 22.35 → 22.36（本次仅本地预览，暂不发布）。
+     ------------------------------------------------------------ -->
+<!-- v22.35 2026-12-06
+     ★ 首页卡片顺序再调整：今日待办在上、项目看板在下。
+     【复盘】v22.34 把顺序改成 [项目看板 + 今日待办]，用户实测要的是反过来——今日待办优先展示。
+        本次把今日待办 card（含 focusHost + 列表 + 快速记录）移回项目看板之前。
+     版本戳：app-version 22.34 → 22.35，sw.js CACHE_NAME v78 → v79。
+     ------------------------------------------------------------ -->
+<!-- v22.34 2026-12-06
+     ★ 顶格根因修复 + 首页卡片调序。
+     【复盘】v22.33 改了周报正文 padding，但①部署时漏升 app-version（仓库仍 21.55，线上 22.33
+        是后补的），SW 缓存未可靠失效 → 部分用户仍看到旧页面；②只改了 padding 没抓到真正缩进源。
+     本次修正：
+     ① 顶格根因：周报正文用 white-space:pre-wrap，而草稿文本开头残留换行/空格 → 渲染出"空的首行"，
+        视觉上 bullet 被推到中间。reportContentToSafeHtml 增加 strip 首尾空白，从源头根除。
+     ② 周报编辑器/快照/移动端三处 .field-content padding 8px/4px → 0，并补 text-indent:0，
+        双保险确保 bullet 贴左。
+     ③ 首页卡片调序：mc.innerHTML 由 [今日待办 + 项目看板] 改为 [项目看板 + 今日待办]，
+        今日待办整块（card + focusHost + 列表 + 快速记录）移到项目看板之后。
+     版本戳：app-version 22.33 → 22.34，sw.js CACHE_NAME v77 → v78。
+     ------------------------------------------------------------ -->
+<!-- v22.25-safety 2026-12-01
+     ★ 全面体检后的 4 项网页端修复（配合桌面端 v22.20 的 3 项）。
+     ① 周报完成口径收紧：v22.21 为「避免整栏空白」放宽成「无 completedDate 就算完成」，
+        导致 10 条几个月前的历史完成全被塞进「本周完成」。现改为：有 completedDate 必须在
+        本周区间内；无 completedDate 时取其 planDate/dueDate，同样必须落在本周，否则不计。
+     ② 删除失败回滚：原实现无论云端成败都先把行从 UI 抹掉，同步失败时刷新又出现，
+        用户以为「删除无效」。现在墓碑与重排都失败时恢复列表并提示，失败不再伪装成功。
+     ③ 收件箱墓碑加时间戳与 TTL：原实现固定 slice(-500)，长期使用后新记录被截掉 →
+        已删项复活。现存 {id,at}，按 30 天淘汰，并兼容旧的纯字符串数组；
+        云端仍写纯 id 数组以兼容桌面端。
+     ------------------------------------------------------------ -->
+<!-- v22.24-id-collision 2026-12-01
+     ★ 修复「上午的培训消失、新转入的任务也没了」——根因是 id 撞号导致整行被覆盖。
+     【证据链】云端 plan_1 的 created_at 仍是 03:47:33（培训创建的原始时间戳），
+     但 title 变成了「能评报告数据核对」→ 不是删除，是同一行被覆盖（按 id upsert）。
+     【根因】桌面端 _new_plan_id 只识别 `plan_数字` 形态并取最大+1：
+       · 网页/云端 id 形如 plan_mx4a2fiq_0，完全不参与计算 → mx 恒为 0；
+       · 调用方传入的 out 只含「本地历史 + 本次新片段」，看不到云端其它行；
+       · 于是新任务被分配成 plan_1，上传按 id 合并，直接把培训那行顶掉。
+     同一处也有网页端隐患：_reusable 用 task_id||title 作键，
+     task_id 全为 null 时同名不同来源会互相抢 id。
+     修复：
+     ① 桌面端 _new_plan_id 改为时间戳式 plan_<b36毫秒>_<序号>（与网页端同风格），
+        不再与任何历史 plan_数字 撞号；
+     ② 网页端 _reusable 复用键收紧为 id:<task_id> 或 t:<title>|s:<source>；
+     ③ 网页端新增 _takenIds 兜底，新分配 id 绝不与任何已有 id 重合。
+     数据修复：恢复被覆盖的 plan_1 为「国家监测平台培训」(12/1 am, done 150分)，
+     「能评报告数据核对」改用新 id plan_mx4r0001_0 排入 12/1 下午。
+     ------------------------------------------------------------ -->
+<!-- v22.23-id-stable 2026-12-01
+     ★ 修复「删掉的任务刷新后又回来」。
+     【根因】_slotsScheduleInsert 无条件用 `plan_+Date.now()+_序号` 生成新 id：
+       · 只要发生一次重排（删一条、插一条、转入一条都会触发），当天所有未完成行
+         都会被换成全新 id，旧 id 变成 stale 被删除；
+       · 而墓碑(plan_del_tombstones)按 id 记录，记的是旧 id → 拦不住新 id；
+       · 同时该函数把 done 行整个丢掉（只把 planned/carried 收进 agg），
+         done 行不参与 out，只能靠调用方 stale 判定里 status!=='done' 侥幸保住。
+     用户实测：删掉「收集资料」「工艺整理」，云端 id 从 plan_mx4nv9yl_0/plan_mx4nvban_0
+     变成 plan_mx4onozm_0/plan_mx4onqj2_0（时间戳 20:38:28/20:38:30），墓碑里躺着旧 id，
+     于是刷新后同名任务"回来"了。
+     修复：
+     ① 新增 preserved：done 行原样并入 out，id/状态/时长完全不被重排改写；
+     ② 新增 _reusable id 池：按 task_id||title 复用该任务原有的片段 id，
+        不再整批换号，墓碑因此持续命中；
+     ③ 入队前过滤已墓碑 id（_tombNow），即使调用方漏滤也不会被排回来；
+     ④ reschedulePlans 的 stale 判定补充：已墓碑 id 一律 stale、done 永不算 stale；
+     ⑤ 新增本地镜像 _planTombCache / fetchPlanTombstones / loadPlanTombstones，
+        供重排同步读取墓碑（网页端原先只有写、没有读）。
+     ------------------------------------------------------------ -->
+<!-- v22.22-inbox-clearing 2026-12-01
+     ★ 修复「备案已转入成为任务，却依旧显示在待转入 / 桌面看板新增任务」。
+     【复盘】v22.21 三项改动本身方向正确，但①部署时漏升 app-version（仍 22.20），
+     版本探测检测不到差异 → 浏览器不自动刷新，用户实测跑的还是旧代码；②过滤条件写错。
+     本次修正：
+     ① app-version 22.20 → 22.22，并同步 sw.js CACHE_NAME v68 → v69。
+        这是让线上新代码真正送达浏览器的必要一步（侧边栏版本标会显示 v22.22）。
+     ② 桌面任务栏过滤条件纠正：v22.21 只排除 source==='inbox'，但收件箱项转入时保留的是
+        原来的 source（如 node:可扬 - 环评 - 报告编制），永远不等于 'inbox' → 「备案」
+        转入后仍被当作桌面新增任务收进本栏。改为只认 source==='new'（桌面新建写死的值）。
+     ③ 收件箱清理改为「读-改-写定点摘除 + 等墓碑真正落云」：新增
+        removeInboxItemFromCloud(id)，先拉云端最新 content 再剔除该 id 写回，避免
+        saveInbox 整份覆盖把别的条目抹掉；saveInbox 改为返回 Promise，转入流程等
+        云端摘除与墓碑写入都完成才提示成功，半成功时明确告知而非静默。
+        云端实测证据：计划行 created_at 05:50:01Z 已写入，但 inbox.updated_at 停在
+        05:49:56Z、墓碑无该 id → 证实旧代码在计划写成功后收件箱清理并未落地。
+     ④ 修掉 withTimeout 同名覆盖：4049 行与 9173 行各定义一个同名函数（同一全局作用域），
+        后者覆盖前者 → 超时不再 reject 而是 resolve(fallback)，fetchAllRows 的
+        「拉取超时」分支成了死代码，真正超时被当成「接口返回 false」，无法区分。
+        现第二个改名 withTimeoutFallback，5 处调用点同步更新。
+     ------------------------------------------------------------ -->
+<!-- v22.21-planfix 2026-12-01
+     ★ 修复「收件箱转入后仍在待转入 / 同一任务重复出现在两栏 / 周报本周完成为空」。
+     ① 墓碑只增不减：saveInboxTombstones 原为整份覆盖（new Set(ids)），而删除与转入
+        两处调用都只传单个 id → 每写一次就抹掉历史墓碑，已转入项失去保护、下次拉云端
+        复活。改为「先读本地存量再合并」，云端同样读-改-写，最多留 500 条。
+     ② 桌面任务栏按来源过滤：桌面从收件箱转入时 task_id 也为 null（收件箱项无 task
+        关联），原 loadDeskTasks 仅按 task_id is null 捞取 → 同一条既在「待转入任务」
+        又在「桌面看板新增的任务」。现排除 source=inbox 与已墓碑 id。
+     ③ 周报完成口径改为双来源并集：tasks.completed 之外，并入本周 task_plans
+        status='done' 的行（在看板勾完成只写 task_plans）。原实现只认前者 → 「本周完成」
+        恒为空，同一任务又落进「未完成与原因」。已计入完成的任务不再出现在未完成栏。
+     ④ 新增 ensureWeekPlans()：_allPlansForWeek 此前只有读取、从未赋值，
+        「本周完成/未完成原因/下周三件事」里来自看板的部分因此恒为空。现首次渲染补拉
+        一次本周计划；用一次性标记兜住空数据场景，避免渲染↔回调解形成死循环。
+     ------------------------------------------------------------ -->
+<!-- v22.20-perf-and-correctness 2026-11-29
+     ① 报告编辑器不再覆盖手工编辑：手工字段打标记，自动字段只在未手工编辑时生成；
+        切换周报/月报页签不把自动展示值写回内容。
+     ② 编辑器加「套用五段式」按钮（方案B：默认模板不变，用户主动点才替换）。
+     ③ 计划写入（删除/保存/转入）后清日历缓存并强制刷新，杜绝“删了还显示、插了看不见”。
+     ④ 报告字段输入防抖 400ms + 失焦立即落盘；内存态即时更新。
+     ⑤ 收件箱云端读取 60 秒节流，本地写入后乐观渲染不回读，消除竞态。
+     ⑥ 软刷新指纹补上 reportContents/reportTemplates/收件箱/长期完成度。
+     ⑦ 月报页点「生成周报草稿」自动切回周报。
+     ⑧ 两个 1 秒定时器合并为一个，仅在文本变化时写 DOM。
+     ⑨ 输入中自动重绘保留 contenteditable 字段的焦点与选区（按 data-field）。
+     ------------------------------------------------------------ -->
+<!-- v22.19-inbox-report-merge 2026-11-29
+     ① 收件箱「本周周报·五段式草稿」直接合并到「报告模板编辑器」：收件箱只在「记一笔」留入口按钮，
+        生成/编辑/导出/历史全部在编辑器内完成；共用 reportTemplates.weekly / reportContents.weekly
+        与 generateReportContent，不再有独立的周报卡片与重复实现。
+     ② 收件箱布局调整：记一笔 → 待转入任务 → 桌面看板任务 → 未完成原因分布（最下）。
+        generateReportContent 增补五段式字段识别（本周完成/关键进展/未完成与原因/下周三件事/卡点与求助）。
+     ------------------------------------------------------------ -->
+<!-- v22.18-longtask-every-workday 2026-11-29
+     ★ 长期任务不再受 endDate 限制：未完成任务从 startDate 起「每个工作日」自动排入上午/下午，
+       直到任务完成；当天有插单时仍按剩余容量自动压缩长期任务。两端同规则。
+     ------------------------------------------------------------ -->
+<!-- v22.17-sched-speed-and-longtasks 2026-11-29
+     ① 删除任务改为乐观删除：本地立即移除+即时重绘，云端墓碑/重排后台异步，按钮不再长时间转圈；
+     ② 左下角时间改为当前时间每秒刷新（原首次加载时间永久冻结）；
+     ③ 长期任务（任务分配里带 startDate/endDate 的未完成任务）按上午/下午剩余容量自动排入：
+        插单先占、长期填剩余，无插单则占满整个时段；休息日不自动排。
+     ④ 日历切换/首次打开加速：同范围 45 秒缓存 + stale-while-revalidate + 去重在飞请求；
+        修复日模式 days[6] 越界导致 endStr 错误。
+     ------------------------------------------------------------ -->
+<!-- ============================================================
+     v21.68-district-header-sticky-top  2026-11-03
+     修复辖区表头垂直滚动时跟着滚走（v21.67 引入的回归）。
+       · 根因：v21.67 的 #projectsCard th.district-header 规则（position:relative /
+         position:sticky 但无 top）覆盖了 .table-wrap th 的 position:sticky; top:0，
+         导致辖区表头失去垂直粘性，纵向滚动时滚走，而其它表头（预审/环评…）仍固定。
+       · 修法：district-header 未冻结=position:sticky;top:0（与其它表头一致，水平不固定）；
+         冻结=position:sticky;top:0;left:var(--district-left)（横纵都固定）。
+       · 版本戳 21.67 → 21.68 触发版本探测自动刷新。
+     ------------------------------------------------------------
+     v21.62-mobile-split  2026-10-30
+     修复「第二天打开工作台，数据是之前的旧数据，强制刷新(Ctrl+Shift+R)后才对」：
+       根因：Service Worker 的 fetch 处理器对所有 GET 请求都拦截，包括**跨域的 Supabase REST API
+       请求**。旧版 sw.js 的“其它静态资源”分支会 `caches.match(req)` 命中即返回、并 `cache.put` 把
+       响应写入 Cache API —— 于是 Supabase 的查询结果（projects/tasks/work_logs 等）被 SW 缓存。
+       普通打开走 SW，Supabase 查询直接命中 SW 缓存里的**旧数据**喂给页面 → 显示旧数据；
+       而 Ctrl+Shift+R 会**绕过 SW** 直连网络 + no-store → 拿到真最新数据。这与 v21.55 的
+       “必须强刷才见最新版”是同一类表象，但 v21.55 只修了 index.html 导航的 no-store，漏掉了
+       跨域数据请求也会被 SW 缓存这一层。
+       修复（仅 sw.js，1 处）：
+         ① fetch 处理器对**跨域请求**（url.origin !== 页面 origin，即 supabase.co）一律
+            `fetch(req,{cache:'no-store'})` 直连网络、**绝不缓存**，从根上杜绝旧数据被 SW 回放。
+            同域导航请求仍走 no-store 网络优先（保留离线 fallback 到 .）；同域静态资源保持缓存优先。
+         ② CACHE_NAME 升 v47，旧缓存(v46 及以前，含过期 Supabase 响应)在 activate 时清空。
+       说明：index.html 仅升 app-version(21.61→21.62) 触发版本探测自动刷新，使旧页面打开即重载新 SW。
+       纯 SW 缓存策略改动，不动任何业务/同步逻辑。
+     ------------------------------------------------------------
+     v21.61-node-task-sync  2026-10-28
+     修复「节点作为工作任务分配后，点击完成任务，对应的项目节点没有一并切到完成 /
+       过一会儿又变回未完成」：
+       根因：toggleTask 在完成关联任务时虽然把 node.status 改成 done（与 cycleNode 一致），
+       但其节点分支只调用 markProjectNodesEdited(p)（打时间受限的 _nodesAt，TTL 10 分钟），
+       漏掉 markModified(p)（打 _modAt）。mergeCloudStateBeforeUpload → mergeProjectNodes
+       的守卫顺序是 hasFreshNodesEdit（仅 10 分钟）再 hasPendingMod；超过 TTL 后的下一次
+       同步会走"云端为权威"分支，把本地刚置 done 的节点按云端陈旧值改回 progress/pending。
+       cycleNode 早已同时打两标记，此处对齐。
+       修复（1 处）：
+         ① toggleTask 节点分支补 markModified(p)（在完成态赋值之后），
+           使"任务完成→节点 done"带 _modAt，任何时刻的合并都以本地为准、不再回退。
+       说明：问题②"分配节点为任务时自动置进行中"此前已在 assignFromSelection 实现
+       （node.status='progress' + markModified(p)），本次一并纳入回归验证，确认其耐久。
+     ------------------------------------------------------------
+     v21.60-mobile-split  2026-10-28
+     修复「恢复（回退）到某个历史版本后，下一次同步又被云端最新版覆盖回去」：
+       根因：applySnapshotPayload 只会从「拉取前本地缓存 _localCache」回填 _modAt，
+       而旧快照绝大多数记录没有 _modAt（createSnapshot 创建时已剥离该标记）→ 恢复后
+       这些记录被当成"未改动"→ 下次 syncToSupabase → mergeCloudStateBeforeUpload 走
+       "本地无 _modAt → 以云端为准"分支，把刚恢复的旧版本整体覆盖回云端最新版；
+       且 mergeProjectNodes 只认 hasFreshNodesEdit、不认 hasPendingMod → 节点/项目状态
+       也被云端顶回最新 → 用户看到"恢复为之前某个版本后，下一次同步又把它覆盖成最新的"。
+       修复（共 3 处）：
+         ① 新增 markAllRestoredAsModified()：restoreSnapshotById / restoreLatestSnapshot
+            恢复旧版本后，给全部恢复出来的项目(全桶)/任务/日志打 _modAt + 置 _pendingUpload
+            + 立即 syncToSupabase(true) 推送并生成新快照，使恢复版本成为"最新"。
+         ② mergeProjectNodes 增加 hasPendingMod 守卫：本机刚恢复/改过的项目节点与整体状态
+            以本地为准，不再被云端最新版覆盖回去。
+         ③ 头部注释 / app-version：21.59 → 21.60。
+
+     v21.59-mobile-split  2026-10-28  ★ 上一稿
+    修复「搁置的项目上传成功后跳回之前正常的状态；点击完成的任务又变回未完成状态」：
+      云端取证（projects 表 83 行 / tasks 表 12 行 / snapshots 表 68 份）确认是**同一个根因**：
+      ① projects 表 83 行的 updated_at **全部是同一毫秒**（2026-10-28T03:13:02.024+00:00）
+         → 证明每次上传都在**整表重写全部 83 行**（upsert onConflict:'id' 无条件覆盖每一行）。
+      ② tasks 表 12 行的 updated_at 全部停在 9 月（mapTask 不带该列）→ 任务完成态长期没写进过云端；
+         tasks.updated_at 与 projects.updated_at 都**不可信**，无法用于 last-writer-wins 判定。
+      ③ 快照表实证：id_213（永一纤维）的主表/搁置归属在同一分钟内**来回翻转 4 次**；
+         同时 tasks 数量在 10/11/12 之间抖动 → 有**多个浏览器实例**（电脑+手机+平板，
+         device 标识全是 'Mozilla/5.0 (Windows'）各自持有不同状态的 appData，
+         每 30 秒各自整表上传一次 → **最后写入者胜出**，互相把对方的"搁置""完成"覆盖回去。
+      ④ 症状对应：刚搁置的项目被另一实例用旧归属整表覆盖 → "跳回正常状态"；
+         刚勾选完成的任务被另一实例用 completed=false 整表覆盖 → "又变回未完成"。
+
+    修复（记录级增量上传 + 记录级裁决，共 8 处）：
+      改动1（新增 markModified / hasPendingMod / clearModMarks）：
+        任何本地修改（搁置/归档/终止/恢复/节点状态/任务完成/项目编辑）都给该记录打 _modAt 时间戳，
+        语义 = "本机改过、尚未被云端确认"。_modAt 只存 localStorage，不进云端表。
+      改动2（syncToSupabase 的 projects/tasks 构造）：改为**增量上传** ——
+        只上传带 _modAt 的行 + 云端尚不存在的新行。**未改动的行根本不发出去**，
+        从根上杜绝"陈旧副本整表覆盖云端新状态"。同时修正 projectIds 改用全量 id（否则
+        tasks/workLogs 会被误过滤出上传批次）。
+      改动3（mergeCloudStateBeforeUpload）：新增**归属裁决** ——
+        本地未改动的行若云端说它已归档/搁置/终止，则把本地归位到对应桶；
+        本地带 _modAt 的行则本地赢，不被云端旧归属覆盖。任务完成态同理。
+      改动4（新增 capturePendingMods / restorePendingMods）：拉取**前**捕获本机待上传的行，
+        拉取**后**回填 —— 云端重建 projects/tasks 时整体替换本地，会把本机刚做的改动冲掉，
+        这是"保存后跳回"的直接原因。回填保留归属桶与字段值。
+      改动5（applySnapshotPayload）：快照整体覆盖会抹掉 _modAt 标记与 _modAtPending，
+        从拉取前的本地缓存 _localCache 取回（与 v21.52/v21.58 的 workLogs/reportCommission 同构）。
+      改动6（createSnapshot）：快照剥离 _modAt / _modAtPending —— 它们是"本机待上传"标记，
+        不应让别的设备误以为自己有待上传改动。
+      改动7（上传成功后）：统一清除 _modAt 与 _modAtPending（与 clearDoneEdits 同一时机）。
+      改动8（头部注释 / app-version）：21.58 → 21.59。
+
+    验证：node --check 通过；抽取线上真实函数跑回归 **23/23 PASS**（覆盖搁置回填、
+    任务完成回填、归属裁决双向、未改动行以云端为准、TTL 过期、上传后清标记等）。
+
+     v21.58-mobile-split  2026-10-20
+    修复「工作日志界面新增日志，显示上传成功后却消失；Ctrl+Shift+R 强制刷新后又出现」：
+      云端取证（work_logs 表 44 条 / snapshots 表 61 份快照）确认四层叠加根因：
+      ① 快照整体覆盖 workLogs：applySnapshotPayload 里 `Object.keys(payload).forEach(k => appData[k]=payload[k])`
+         把本地 workLogs 整体换成快照的（旧快照里没有刚新增的日志）→ 新日志被抹掉。
+         v21.52 只给 reportCommission 做了"本地优先"合并保护，workLogs 漏了。
+      ② id 计数器高水位回退 → 新 id 撞上云端已占用 id → upsert(onConflict:'id') 直接覆盖那条记录。
+         云端实测 _idCounter 在 2919→2918→2911→2909 之间反复回退；且 id_2910 只在快照里、
+         id_mvhwutpxft 只在表里 —— 两边各缺一半，getNextId() 只扫本地，看不见云端独有的高位 id。
+      ③ 快照分支的顺序缺陷：合并云端 work_logs 发生在 applySnapshotPayload 内部算 maxId **之后**，
+         云端独有的高位 id 那时还没并进来 → 计数器漏算。
+      ④ 假成功：work_logs 整批 upsert 失败后降级逐条，但 `if (ok.length>0) continue;` 把失败行静默吞掉
+         → 界面弹"✅ 已同步"而实际没进云端 → 下次拉取被旧快照覆盖 → 用户看到的"消失"。
+      修复：
+        a) applySnapshotPayload：合并快照后保留「本地有而快照没有」的日志（本地优先，与 reportCommission 同语义）。
+        b) 抽出 _refreshIdCounterHighWater() 统一计算 id 计数器高水位（快照/分表两分支共用），
+           并把「拉取前本地缓存的计数器」纳入，只增不减。
+        c) 快照分支在 mergeWorkLogsFromCloud 之后补调 _refreshIdCounterHighWater()（修顺序缺陷）。
+        d) getNextId() 扫描范围加上墓碑 id（_deletedProjectIds/_deletedTaskIds/_deletedWorkLogIds），
+           已删除的 id 不再被复用。
+        e) mergeWorkLogsFromCloud：云端行也检查墓碑（原来只检查本地行）→ 已删除的日志不会被云端"复活"。
+        f) 上传链路：work_logs 整批失败降级逐条后，失败行再"置空 project_id"二次重试；仍失败的记入
+           _failedWorkLogIds 并置 hasError（如实报失败，不再静默吞掉）；上传结束后统一回查云端确认落库，
+           缺失的单条补写。addWorkLog 上传后回查该 id 是否真在云端表里，据实提示成功/失败。
+      纯数据一致性/同步逻辑改动，不动界面、不动排序、不动结算与报告逻辑。
+v21.57-mobile-split  2026-10-20
+    线上 v21.57 增量（节假日云端托管 + 自动刷新会话护栏），本版以其为基准继续修补。
+v21.56-mobile-split  2026-10-20
+    修复「结算管理类型筛选（如排污登记）后，执行报告/环保脸谱数据填报行仍显示」：
+      根因：renderSettlement 的类型筛选（typeFilter → templateId）只作用于普通项目 allProjects，
+        数据填报行 reportRows 只应用了公司搜索过滤，未应用类型/日期筛选。
+      修复：reportRows 构造时追加过滤——
+        a) 类型：按「模板名 == 填报类型名」匹配。选「排污登记」时执行报告/环保脸谱行全部隐藏；
+           若模板列表建了「执行报告」「环保脸谱」同名模板，选中时对应填报行正确显示。
+        b) 日期：填报行完成日期口径 `${year}-12-31`，与普通项目 doneDate 同规则过滤起止。
+      统计摘要（项目数/总提成/已结算/待结算）随过滤结果自动联动。
+      移动端结算卡片走同一 allProjects，自动跟随。
+v21.55-mobile-split  2026-10-19
+    修复「每次打开都必须 Ctrl+Shift+R 才能看到最新版」：
+      根因：sw.js 导航请求用 fetch(req,{cache:'reload'})，该模式遇服务器 304 Not Modified
+        时浏览器会沿用 HTTP 缓存里的旧 index.html 副本（之前打开时缓存的版本），
+        普通打开永远拿到旧页面，只有强刷（无条件请求）才拿新的。
+      改动1（sw.js，缓存名升 v45）：导航/带 _= 参数的请求改为 fetch(req,{cache:'no-store'})，
+        真正绕过 HTTP 缓存；去掉旧的 cache.put 离线缓存（避免旧副本被回退），离线才 fallback 到 .。
+      改动2（index.html）：新增 <meta name="app-version" content="21.55"> 版本戳；
+        页面末尾加版本探测脚本，每次打开用 index.html?_=时间戳（Fastly 按完整 URL 缓存，
+        随机参数回源拿最新）拉回文本，比对 app-version，不一致则 location.reload(true) 自动刷新。
+      双保险：no-store 导航保底拿最新 + 版本戳探测在缓存仍命中旧版时自动 reload。
+v21.54-mobile-split  2026-10-16
+    项目节点完成计入周报/月报「本周/本月工作内容」：
+      背景：用户直接在项目卡片/详情里点击节点完成（未走「任务分配」生成 task），希望该完成节点
+        能出现在周报/月报的「本周工作内容」「本月工作内容」里。
+      改动1（数据结构）：节点完成时记录 completedDate。
+        completeAllNodes：批量完成节点时给每个节点写 completedDate = today。
+        cycleNode：单点切换节点到 done 时写 completedDate；从 done 切回其他状态时清空。
+        已有关联 task 的同步逻辑保持不变。
+      改动2（报告生成）：generateReportContent 的「本周工作内容」「本月工作内容」在原有
+        allTasks 筛选基础上，追加遍历 activeProjects 的 nodes，筛选「status==='done' 且
+        completedDate 落在本周/本月范围内」的节点；若该节点已有关联 task 且 task 已计入列表，
+        则跳过避免重复。
+      向后兼容：旧节点无 completedDate 不会计入（无法判断完成日期），新完成节点正常计入。
+      纯节点/报告生成逻辑改动，不动同步、不动排序。
+v21.53-mobile-split  2026-10-14
+    修复「周报周期显示 10 月，本周工作内容却显示 9 月的任务」：
+      根因：reportContents 会缓存每个字段的生成内容。用户上次生成周报时，「本周工作内容」被写成
+        2026-09-14 ~ 2026-09-20 的文本。之后进入报告模板再点「刷新预览」，预览逻辑先读缓存
+        contents[f]，只要缓存非空就直接使用，不再调用 generateReportContent 重新按当前日期计算。
+        而报告周期（reportPeriod）是在 previewReportFromEditor 里实时算的，所以显示正确，
+        字段内容却停留在旧缓存。
+      修复：previewReportFromEditor 刷新预览时，对「项目概况/完成进度/工作日志/本周工作内容/
+        本月工作内容/下周计划/下月计划/存在问题/风险/阻碍/逾期」等数据驱动字段，强制忽略缓存、
+        重新生成。手动编辑类字段（不在列表内）仍保留缓存，避免误覆盖。
+      纯报告预览逻辑改动，不动数据结构、不动排序、不动同步。
+v21.52-mobile-split  2026-10-12
+    修复「数据填报勾选结清后，再次同步就被清掉」：
+      根因1（快照覆盖）：reportCommission 只存在于快照 payload 与 localStorage、没有独立表。
+        v21.50 才新增 settled{`${type}|${公司}|${年份}`:{paid,paidDate,note}} 映射，早于 v21.50 生成的
+        旧快照里 reportCommission 只有 defaultAmount/perCompany/settledYears。
+        applySnapshotPayload 对快照字段是整体覆盖 → 旧快照一应用，所有勾选的结清被静默清空。
+      根因2（兜底源错误）：applySnapshotPayload 缺字段时用 appData[key] 兜底，但 loadData() 首次启动
+        的顺序是先 loadFromSupabase()、之后才读 localStorage，此刻 appData 还是初始默认值
+        （reportCommission 无 settled 桶）→ 兜底值再经 localStorage.setItem 落盘，把刚勾选的结清永久抹掉。
+      根因3（快照停滞）：startAutoSync 30s tick 发现 _pendingUpload 时调 syncToSupabase()（无快照标记），
+        只写分表就清掉 _pendingUpload，云端快照永不前进 → 每 30 秒都在拿同一份旧快照覆盖本地。
+      修复：① 新增 _mergeReportCommission —— settled/settledYears 按 key 并集、"true 不回退"
+        （本地已结清永远优先，快照里已有的 paid=false 保留）；perCompany/defaultAmount 快照优先、缺失补本地。
+        ② 新增 _localCacheValue —— 兜底与合并一律取自拉取前已落盘的本地缓存，而非启动瞬间的 appData。
+        ③ startAutoSync 的 _pendingUpload 分支改 syncToSupabase(true)，上传同时生成快照。
+        ④ 数据填报四个写入口（toggleReportInst / confirmReportDatePicker / saveReportSettlementEdit /
+           saveReportCommissionConfig）改 syncToSupabase(true)，结清状态才真正进云端快照。
+      纯同步/合并逻辑改动，不动数据结构、不动排序、不动渲染。
+v21.51-mobile-split  2026-10-10
+    结算管理排序：未结清的数据填报行排到所有普通项目之上，已结清的数据填报行排到最后
+      —— 截图反馈「平创/天鑫橡塑/花晓/三棉(📦归档+✅已结清)在上，乐亿达/晨合/海垦/创瑞/和泰
+         数据填报(📌待结清)在下」，未结清项应优先展示。
+      两处共用渲染器都改成同一顺序（跨公司前置，不再仅在公司组内前置）：
+        a) 桌面表格 IIFE：渲染顺序改为「未结清填报行 → 普通项目(未结+已结) → 已结清填报行」，
+           填报行渲染体提取为 _renderReportRow 复用。
+        b) 卡片模式 allProjects：同样的三段式全局分组，废弃原「按公司交错」拼接
+           （原口径会让较早公司的已结清项目压在较晚公司的待结清填报行之上）。
+      纯排序改动，不改数据结构、不改结算状态机、不改同步逻辑。
+     v21.50-mobile-split  2026-10-10
+     基于 v21.49-mobile-split 另存改写，原文件未改动。
+     ★ 结算管理表格中数据填报行的「分期/备注/操作」三列已与普通项目行完全一致：
+       分期列渲染 100% 单期 installment-item（复选框 + 100% + 结清日期，勾选=结清、点日期改结清日期），
+       备注列显示备注文本，操作列 ✎ 弹编辑弹窗（结清日期 + 备注）。
+       结清粒度细化为「类型+公司+年份」：appData.reportCommission.settled[`${type}|${公司}|${year}`]
+       = {paid,paidDate,note}；行级缺失时回退旧 settledYears[year]，历史已结清行不回退。
+       key 一律 data-key + this.dataset.key 传参，避免公司名特殊字符破坏 onclick。
+       旧 settleReportYear(y) 已无 UI 调用但保留。排序未变（未结清在前）。
+
+     v21.50 调整（专项：结算管理数据填报行的「分期 / 备注 / 操作」三列改为与普通项目行一致）：
+     · 分期列：不再显示"—"，改为渲染一个 100% 单期分期（复选框 + 100% + 结清日期），
+       结构与普通项目行的 installment-item 完全相同；勾选 = 结清，点击日期改结清日期。
+     · 备注列：不再显示"—"，改为显示该行的备注文本（可为空），与普通行渲染一致。
+     · 操作列：不再显示"结清"按钮，改为"✎"编辑结算按钮（点击弹出编辑弹窗：结清日期 + 备注）。
+     · 结清粒度由「按年」细化为「类型+公司+年份」一行一条：
+       新状态存 appData.reportCommission.settled[`${type}|${company}|${year}`] = {paid, paidDate, note}；
+       旧 settledYears 按年份的状态仍作为兜底读取（_reportIsSettled 先查行级、再查年份级），历史已结清行不会回退。
+     · 桌面表格与移动端 m-settle-card 双端同步改造；数据填报行仍按「未结清在前、已结清在后」排序。
+     · 新增函数：_reportSettleKey / _reportSettleState / _reportIsSettled / _reportSettleNote /
+       toggleReportInst / openReportDatePicker / confirmReportDatePicker /
+       editReportSettlement / saveReportSettlementEdit。
+     · key 一律经 data-key 属性传递（this.dataset.key），避免公司名含特殊字符破坏内联 onclick。
+
+     v21.49-mobile-split  2026-10-10
+     基于 v21.48-mobile-split 另存改写，原文件未改动。
+
+     v21.49 调整（专项：三处 UI 微调）：
+     · 数据填报页移除提成/合计显示（PC 端表格去掉"提成"列，移动端卡片去掉提成行，
+       底部合计移除），计算逻辑仍保留供结算管理使用。
+     · 工作日志输入框改小：PC/移动端高度分别由 150px/120px 改为 120px/100px，
+       并加 max-height:40vh，最多占页面一半。
+     · 结算管理数据填报行的"分期/备注/操作"列样式与普通项目行保持一致
+       （分期列居中对齐并设置 min-width:150px；未结算数据填报行仍优先于已结算显示）。
+     · 数据填报公司名输入由 onchange 整页重绘改为 oninput 即时写入 appData 并 saveData()
+       （onReportCompanyChange），避免改公司名后整页重绘把刚输入的内容回退。
+     · 纯 UI/输入行为改动，不动任何数据结构与同步逻辑。
+
+     v21.42-mobile-split  2026-09-26
+     基于 v21-mobile-split 另存改写，原文件未改动。
+
+     v21.42 调整（专项：云同步页「版本历史与恢复」改为可折叠，缩短页面）：
+     · 整卡改为 <details> 折叠面板，默认收起（summary=标题 + 展开/收起箭头）。
+     · 懒加载：首次展开才调 loadSnapshotListUI()（省一次云端快照索引请求）；
+       渲染时不再无条件拉取。恢复/清理后仍会即时刷新已加载的列表。
+     · 纯 UI 改动，不动任何同步/快照/口令门逻辑。
+
+     v21.41 新增（专项：应用内口令门 —— 进站验证 + 云端已验证设备管理）：
+     · 【新功能】进站先输口令：全局口令 SHA-256 哈希存 Supabase settings 表（key=gate_hash），
+       所有设备共用；输对的设备自动登记进 gate_devices（JSON 设备清单，同样存 settings），
+       此后一直免输，直到机主在「云同步 → 应用口令门」里移除该设备，才需重输口令。
+     · 组成（非侵入式，全部为新增代码 + 3 处小挂钩）：
+       ① <body> 开头：#gateLock 锁定层（默认隐藏）+ 同步预检小脚本
+          （本地缓存说"门已开且本机未验证"时立即显示，避免先闪出工作台内容）；
+       ② 主脚本末尾：gate* 模块（设备指纹、SHA-256、云端读写、复核 gateEvaluate、
+          解锁 gateTryUnlock、云同步页管理 renderGateManage/开启/改口令/关闭/移除设备/清空）；
+       ③ 启动钩子：window load 时 gateEvaluate()（与 loadData 并行，不阻塞数据加载）；
+       ④ 云同步页新增「🔐 应用口令门」卡片（renderCloudSync 末尾调 renderGateManage）。
+     · 关键行为：
+       - 云端权威：每次进站都查云端设备清单——被移除的设备即使本地缓存说"已验证"也会重新锁上；
+       - 离线回退：拉不到云端时按本地缓存（wb_gate_cache）放行/锁定，绝不把机主锁死在门外；
+         离线输对口令 → 本地记 pendingReg，联网后自动补登记；
+       - gate_devices 用"读-改-写"整体回写，防多台设备同时注册互相覆盖；
+       - 失败策略：口令门自身任何异常一律放行 + console.error（宁可漏防，绝不锁死）；
+       - 修改口令后已验证设备仍免输；要全员重新验证就再点「清空全部设备」；
+       - 忘记口令自救：Supabase SQL 执行 delete from settings where key like 'gate_%';
+     · 安全边界（必须如实告知）：这是**防偷窥 UI 层，不是加密**——anon key 本就随页面下发，
+       懂技术者可绕过 UI 直接读 Supabase；明文口令不落盘不上云（只存 SHA-256 哈希）。
+     · 本地缓存 key：wb_gate_device_id（设备指纹）、wb_gate_cache（{hash,verified,pendingReg,at}）。
+
+     v21.40-mobile-split  2026-09-17
+     基于 v21-mobile-split 另存改写，原文件未改动。
+
+     v21.40 调整（专项：移动端侧边栏抽屉宽度 → 占屏幕一半）：
+     · 【体验】抽屉原为固定 `width:280px; max-width:85vw`，在 390~414 宽的手机上
+       约占 68~72%，展开后几乎盖住整个内容区。改为**屏幕宽度的一半**。
+     · 修复（仅移动端媒体查询内 1 条规则）：
+       .sidebar{ left:-52vw; width:50vw; min-width:0; max-width:none }
+       —— **必须一并覆盖 base 的 `min-width:220px`**，否则窄屏下 50vw 会被撑回 220px
+          （360px 手机 → 220px 即 61%，达不到"一半"）。left 取 -52vw 保证收起时完全移出视野
+          （比宽度多留 2vw，避免阴影/圆角露出）。`.sidebar.open{left:0}` 不变。
+     · 验证：playwright + Edge 360/390/414 三档，实测抽屉宽 = 视口 50.0%，390 宽下
+       抽屉 195px、右侧露出 195px 内容；导航项「任务分配」「归档 55」等未换行溢出。
+
+     v21.39-mobile-split  2026-09-17
+     基于 v21-mobile-split 另存改写，原文件未改动。
+
+     v21.39 调整（专项：移动端「待分配」占比过大 → 上下各占一半）：
+     · 【体验】v21.38 让上下两区自然堆叠、整页滚动后，待分配卡片多时会把「已分配的任务」
+       顶到很下面（用户反馈：待分配占比太大）。改为：任务页卡片高度锁定在可视区内，
+       .top/.bottom 各 flex:1 平分（各占约一半），内容超出时各自内部滚动，整页不滚。
+     · 修复（仅移动端媒体查询 + 1 处 JS 内联样式，PC 端零改动）：
+       .card:has(.task-layout){min-height:0;overflow:hidden} → 锁高度、裁掉溢出；
+       .task-layout/.top/.bottom{flex:1 1 0;min-height:0} → 上下各半；
+       .top .m-task-cards{flex:1 1 0;min-height:0;overflow-y:auto} → 待分配列表内部滚动
+         （覆盖原 flex-shrink:0，这是 v21.38 重叠的元凶）；
+       .bottom .table-wrap{flex:1 1 0;max-height:none} → 已分配列表内部滚动；
+       JS：#taskTableWrap 的 maxHeight 由写死 '30vh' 改为 _isMobile ? 'none' : '30vh'，
+         否则 30vh 会压过 flex 平分、导致待分配仍明显大于已分配。
+     · 验证：playwright + Edge 真实渲染 390×844，实测 top 高 ≈ bottom 高（各约一半）、
+       topOverflowPx=0、无内容漫入；360/414 宽同样通过；PC 1440×900 回归不变。
+
+     v21.38 修复（专项：移动端「任务分配」待分配区与已分配区重叠）：
+     · 【P0 视觉重叠】移动端任务分配页，上方「待分配」项目卡片列表与下方「已分配的任务」
+       表格区域重合、表格内容被卡片盖住。根因：@media(max-width:768px) 里 .task-layout
+       仍是 display:flex;flex-direction:column，.top/.bottom 各 flex:1 平分有限高度；
+       而 .top 内的 .m-task-cards 是 flex-shrink:0（永不压缩）且 #taskGrid 移动端被设为
+       maxHeight:none + 不滚动 → 内容一旦变多，.top 内容溢出自身盒子（实测溢出 203px），
+       向下漫入 .bottom 区域造成视觉重叠。外层 .card{flex:1} 又限制了可分配高度，
+       使整页无法靠自然增高来消化内容。
+     · 修复（仅改移动端媒体查询内 4 行 CSS，PC 端零改动）：
+       .card:has(.task-layout){height:auto;flex:none} → 任务页卡片按内容自然增高；
+       .task-layout{display:block;height:auto;flex:none} → 取消上下 flex 平分；
+       .task-layout .top/.bottom{display:block;height:auto;flex:none} + .bottom{margin-top:12px}
+       → 上下自然堆叠、留出间隔，整页交由外层 .main-content(overflow-y:auto) 统一滚动。
+     · 验证：playwright + Edge 真实渲染 390×844 移动端视口，修复前 topOverflowPx=203 /
+       contentSpillsIntoBottom=true（复现重叠），修复后 topOverflowPx=0 /
+       contentSpillsIntoBottom=false；PC 1440×900 回归 topOverflowPx=0、上下仍等比平分；
+       _chk_js.js 0 语法错误。
+
+     v21.37 修复（专项：snapshots 表只增不减 → 加保留策略 + 手动清理）：
+     · 【隐患】实测 snapshots 表 24 天已 244 行 / payload 合计 23MB（单行约 99KB），
+       峰值单日 59 个。成因：scheduleAutoUpload() 的 2 秒防抖回调调 syncToSupabase(true)，
+       每次改动（勾任务/改项目/写日志）都会 insert 一整份快照；全文件只有 insert + 两处
+       select，无任何 delete/裁剪 → 约 1MB/天，Supabase 免费 500MB 约 1 年写满。
+     · B 保留策略：新增 SNAPSHOT_KEEP_RECENT=15 / SNAPSHOT_KEEP_DAYS=30 与
+       computeKeepSnapshotIds()（纯函数）+ fetchSnapshotIndex()（分页读索引）+ pruneSnapshots()。
+       createSnapshot() 在 insert 前先裁剪旧快照（尽力而为，裁剪失败不影响本次创建）。
+       规则**按设备分组**分别计算：① 每设备保留最近 15 个；② 近 30 天每天保留最新 1 个。
+       按设备分组保证任何设备都不会丢掉自己的"最近快照"（loadLatestSnapshot 优先取本设备最近
+       一条，保留下限 15 远大于 1 → 功能零风险）。带 _pruningSnapshots 重入锁防并发裁剪。
+     · C 清理按钮：「版本历史与恢复」卡片新增「🧹 清理历史快照」+ 快照总数/策略提示行。
+       点击先 dryRun 预览（显示总数 / 待删 / 保留数），确认后执行同一套 pruneSnapshots，
+       被删除的旧版本不可恢复。自动裁剪与手动清理共用同一函数，避免两处逻辑漂移。
+     · 权限：卡片建表 SQL 已含 `grant insert, select, delete on public.snapshots to anon`，
+       无需改 SQL。
+     · 验证：_chk_js.js 0 语法错误；_test_sync_scenes.js 全部通过；_test_v2127.py 全部通过；
+       保留策略算法用真实云端索引数据离线复算核对。
+
+     v21.36 修复（专项：跨设备日志不可见 / 网页补拉缺失）：
+     · 【P0 桌面写日志 → 网页「工作日志」不显示】经真实生产数据验证：桌面 submit_log 写入成功
+       （HTTP 201，work_logs 表确有该行，字段 date/type/project_id/content 齐全）；网页
+       mergeWorkLogsFromCloud 按 id 合并也保留全部云端行（快照分支与分表分支均已验证）。
+       真正缺口是「网页从不主动拉取」：
+       ① loadData 的 _autoPull = autoSyncEnabled || !_hasLocalData —— autoSync 关且本地有数据时
+          直接跳过 loadFromSupabase，只读 localStorage 缓存 → 浏览器「刷新」同样不拉取；
+       ② 「📤 上传」按钮 manualUpload 只上传、不拉取；
+       ③ 快照分支 work_logs 合并被 try/catch 静默吞掉，失败仍报「已同步」。
+     · 修复：loadData 新增 _needWorkLogPull = !_autoPull，在缓存恢复分支 return 前单独补拉
+       work_logs 并 merge + 落盘（只补日志，不动 projects/tasks 的「本地优先」模式）；
+       manualUpload 改为双向（上传成功后再 loadFromSupabase + renderPage）；
+       快照分支合并失败 console.warn → console.error，不再伪装成功。
+     · 验证：_chk_js.js 0 语法错误；_test_sync_scenes.js 全部通过；_test_v2127.py 全部通过。
+
+     v21.35 修复（专项：模板中心顺序保存）：
+     · 【P0 模板顺序保存后再次同步恢复原样】applyCloudSideTablesFromRes（快照分支）漏写
+       template_order 处理 → 走快照路径时模板顺序被云端 templates 表的主键顺序覆盖。
+       与非快照路径（loadFromSupabase 第 2334-2343 行）保持一致，应用 settings.template_order。
+     · 【顺带验证】company_order 已在该函数正确处理。
+     · 【P1 _dataVersion 数据污染】importData 将模块级 _dataVersion 设为数组 [] → 导出后污染。
+       已从删除列表移除。
+     · 【P0 item.id 存储型 XSS】viewReportHistory / viewReportDetail 中 item.id 裸插 onclick →
+       importData 导入恶意 JSON 可注入。改用 escAttr 转义（3 处）。
+     · 【P1 addReportField 重复字段】无去重检测 → 同名字段导致 querySelectorAll 覆盖。加检测。
+     · 【P1 importReportTemplate 无校验】type/fields/contents 无类型检查 → 可创建无效模板。
+       加 weekly/monthly 限制 + Array/object 校验。
+     · 【P2 tpl.tags[0] 空值】executeBatchImport / toggleProject 直接访问 tpl.tags[0] →
+       导入模板缺 tags 时 TypeError。加 (tpl.tags &&) 保护。
+     · 【P2 批量导入未同步结算】executeBatchImport 未调用 syncSettlementsWithProjects →
+       结算数据不更新。已补调用。
+     · 【P2 Blob URL 泄漏】exportData / exportReportTemplate 未 revoke → 长期内存泄漏。
+       已加 URL.revokeObjectURL。
+     · 【P1 批量导入标签缺失】executeBatchImport 存在性检查不含 tag → 同公司同模板不同标签被拒绝。
+       toggleProject 同问题。均已加 tag 维度。
+     · 【P1 导入内部字段污染】importData 未剥离墓碑/时间戳/版本号 → 跨设备导入后目标设备
+       继承源设备墓碑 → 上传时从云端删除目标设备独立创建的项目。已加内部字段剥离。
+       列表项已用 data-ckey 但编辑弹窗漏改。改用 data-ckey + getAttribute 安全模式。
+     · 【P1 公司云端复活】removeCompany 只记了项目墓碑，公司名本身无墓碑 → 上传只 upsert 不删行，
+       下次拉取用云端列表覆盖本地 → 公司"复活"。新增 _deletedCompanyNames 墓碑 + 上传删除 + 拉取过滤。
+     · 【P1 editSettlement 崩溃】v21.17 声明已修 inst.amount/inst.ratio 兜底但实际未落地。
+       旧分期记录缺 amount 字段时 toFixed 抛错 → 按钮静默无响应。加 ?? 0 兜底。
+     · 【P1 assignFromSelection 状态回退】无条件 node.status='progress'，已完成节点被误选时
+       done→progress 静默回退。加 done 检查跳过。
+     · 【P1 assignFromSelection 重复任务】同一节点可反复分配，产生多任务同 nodeIndex。
+       cycleNode/completeAllNodes 只 find 第一条。加已有未完成任务检查跳过。
+     · 【P1 日历完成日截断】completedDate 缺失时退到 todayStr，已完成任务长条跨月到当下。
+       改为缺失时不截断（用原结束日）。
+     · 【P1 统计口径不一致】柱图/折线用 p.status 判完成，饼图用 calcStatus(p.nodes)。
+       桌面看板只 PATCH nodes 不 PATCH status 时，同一项目同一页面出现两个相反数字。
+       统一为 calcStatus(nodes) || p.status === 'done'。
+     · 【P1 周起始日不一致】图表用周日(getDay()=0)为周起始，getWeekLabel 用周一。
+       周日完成任务在图表算"本周"、任务列表归"上周"。统一为周一，并加上周日上限。
+     · 【P2 提成模板负数比例】ratios 只过滤 NaN 不过滤负数。120,-20 总和 100 通过校验，
+       calcInstallmentAmounts 算出负金额。加 r >= 0 过滤。
+     · 【P1 XSS esc() 不转义引号】esc() 用 textContent→innerHTML 只转 & < >，不转引号。
+       公司名/标签名等用户数据放入 value="..." 属性时可注入新属性（如 X"onmouseover="alert(1)）。
+       已在 esc() 内统一补 &quot; 与 &#39; 转义，11+ 处调用点一次覆盖。
+     · 【P1 墓碑拉取侧不过滤 - 项目】_deletedProjectIds 在删除时记入，但云端拉取时（快照分支
+       + 分表分支）从不检查 → 云端删除失败的项目被下次同步复活。已在两处 filter 加墓碑排除。
+     · 【P1 墓碑拉取侧不过滤 - 任务】_deletedTaskIds 同上问题：safeAssignArray 覆盖本地前不
+       检查墓碑，reconcileTasksFromCloud 补回云端任务时也不检查。已在两处加墓碑过滤。
+     · 【P1 快照 payload 墓碑复活】applySnapshotPayload 合并了墓碑（local ∪ snapshot），
+       但合并后未用合并后的墓碑过滤 payload 数据 → 旧快照含已删项目/任务/日志时复活。
+       已补 projects/tasks/workLogs/archived/shelved/terminated 的墓碑过滤。
+     · 【P1 doneDate 时区回退】拉取快照/分表分支用 p.updated_at.split('T')[0] 取完成日期，
+       updated_at 为 UTC，本地 00:00–08:00 会退一天（如 09-12 02:00 本地 → 云端 09-11T18:00Z
+       → doneDate=09-11）。改为 fmtLocal(new Date(p.updated_at))，按本地时区取日期。
+     · 【P1 work_logs 未分页】快照分支合并云端日志用裸 select('*')（1000 行上限静默截断），
+       日志超千条时云端多出部分被丢弃。改为 fetchAllRows('work_logs') 分页拉全表。
+
+     v21.29 修复（专项：上传链路一致性 —— 改动标记清除时机）：
+     · 【P0 改动标记清除过早致双端回退】clearDoneEdits / clearNodesEdits 原本在
+       per-table 成功时即清除 _doneAt / _nodesAt。若本表成功、后续其它表失败使整批抛错，
+       标记已在内存中被清除但未落盘 → 重试时 hasFreshDoneEdit 为假，失去“本地新鲜改动优先”
+       保护，用户刚勾选/取消的完成态会被云端旧值或看板的相反操作静默顶回。
+       改为：仅当“全部表上传成功”后在成功分支统一清除，并立即 localStorage 落盘；
+       另补清 archived/shelved/terminated 的节点标记，避免重载后标记“复活”。
+
+     v21.28 修复（专项：双端协同复查 —— 补齐上传防线与分页盲区）：
+     · 【P1 nodes 无第二道防线】syncToSupabase 里任务完成态有独立的第二道防线
+       （mergeCloudStateBeforeUpload 失败被 catch 吞掉时兜底），但 projects.nodes
+       没有 —— 极端网络下网页会用陈旧 nodes 整行 upsert，把看板刚 PATCH 的节点
+       完成/取消顶回去。现抽取共享函数 mergeCloudProjectsIntoLocal，新增对称的
+       项目节点第二道防线（轻量列子集 id,nodes,status,done_date 再合并一次）。
+     · 【P1 合并与防线无分页】mergeCloudStateBeforeUpload 与任务防线原先直接
+       select('*')（1000 行上限静默截断），改用 fetchAllRows 分页 + 列裁剪。
+     v21.27 修复（专项：双端协同冲突 —— 工作台 ↔ 桌面看板互相覆盖）：
+     · 【P0 节点取消完成无效】mergeCloudStateBeforeUpload → mergeProjectNodes 只做
+       "云端 done → 本地 done"的单调合并，配合"已 done 项目不回退"，网页把节点
+       改回 progress/pending（cycleNode / 取消勾选）后，上传前合并又把节点改回 done
+       写回云端 → 用户操作被静默撤销。改为与 tasks 完全同构的双向合并
+       （云端为权威 + 本地新鲜改动优先），并新增 _nodesAt 改动标记（TTL 10 分钟）：
+       cycleNode / toggleTask / completeAllNodes / 分配任务 四处改节点时打标，
+       上传成功后清除，拉取时 capture/restore 回填。快照 payload 剔除 _nodesAt。
+     · 【P0 节点状态被快照回滚】applySnapshotPayload 与分表分支都会用云端行整体替换
+       appData.projects → 本地刚改、尚未上传的节点状态被抹掉。新增
+       capturePendingNodeEdits / restorePendingNodeEdits 在拉取前后保活。
+     · 【P0 项目状态自相矛盾】桌面看板只 PATCH projects.nodes 不写 status →
+       云端出现"status=done 但 nodes 未全完成"，网页显示已完成而进度条不满。
+       桌面侧已补 status/done_date 回写（并禁止覆盖 archived/shelved/terminated）。
+     · 【P1 完成日期漂移】mapProject 的 done_date 取 p.doneDate，为空就写 null；
+       而拉取侧在"status=done 且 done_date 空"时用 updated_at 兜底，网页每次上传都会
+       刷新 updated_at → 完成日期漂移成"最近一次上传日"（看板同样被污染）。
+       改为 status=done 时必定写出 done_date。
+     · 【P1 取消完成残留】toggleTask 取消最后一个任务后 p.doneDate 未清空
+       （与 cycleNode 行为不一致），结算页/月度统计仍按旧完成日期计入。
+     · 【P1 状态语义对齐】桌面 calc_status 对 [pending, progress] 混合节点判为 pending，
+       工作台判为 progress → 看板统计卡与工作台对不上。桌面已对齐网页 semantics。
+
+     v21.26 修复（全量代码审查第三批 + 剩余 P1/P2 全量清理）：
+     · 【P1 快照回滚】快照分支原先只合并 projects/tasks/workLogs，companies/templates/
+       settlements/data_reports/report_templates/commission_templates 直接取自快照 ——
+       云端期间有变更就会被回滚，随后 syncSettlementsWithProjects 还会把"云端有、快照没有"
+       的结算整条重建为未收款。现以云端表为权威重新合并（applyCloudSideTablesFromRes）。
+     · 【P1 并发】loadFromSupabase 无重入锁（并发拉取互相覆盖、先结束者提前解除
+       _disableAutoUpload → 半新半旧数据被推上云端）。新增 _loadingFromCloud 锁。
+     · 【P1 假成功】syncToSupabase 在 _uploading 时静默 return（调用方仍弹"✅ 已上传"）。
+       改为抛错，调用方按真实结果提示并可重试。
+     · 【P1 去重误删】上传/拉取去重键只含「公司+模板」，把「同公司同模板不同标签」的真实项目
+       当重复项 → 记入墓碑 → 云端行被物理删除。去重键补上 tag。
+     · 【P1 归档丢任务】归档/搁置/终止直接把任务从本地删掉，恢复项目时又分配新 id →
+       原任务 projectId 永久失配，日历与"已分配任务"再无任务。现归档前把任务快照存入
+       projectData，恢复时挂回（并对无备份的旧数据按旧 id 兜底认领）。
+     · 【P1 空数据覆盖】分表分支对 companies/templates/tasks/settlements/data_reports/
+       report_templates/commission_templates 直接赋云端空数组（RLS 拒绝即清空本地）。
+       新增 safeAssignArray() 空数据保护。
+     · 【P1 墓碑丢失】applySnapshotPayload 整体赋值会把本设备的 _deletedXxxIds 清空 →
+       已取消的项目/任务/日志复活。墓碑数组改为「本地 ∪ 快照」并集。
+     · 【P2 分页截断】select('*') 默认上限 1000 行，数据量大时被静默截断。
+       新增 fetchAllRows() 分页拉全表（projects/tasks/work_logs/settlements 等）。
+     · 【P2 分期尾差】各期金额分别四舍五入导致合计 ≠ 总提成。新增 calcInstallmentAmounts()，
+       尾差补到最后一个比例>0 的期上（0 占位期仍为 0）。
+     · 【P2 统计虚高】结算页"总提成/已结算"未过滤未完工项目。现只统计已完成项目。
+     · 【P2 索引错位】提成模板比例过滤掉了 0 占位期（50,0,50 → 2 期），
+       分期数变化导致已付状态按索引整体前移。改为保留 0 占位。
+     · 【P2 周标签跨年】getWeekLabel 不含年份，两年同一周标签完全相同。标签补年份。
+     · 【P2 完成日残留】取消节点完成后未清 p.doneDate，结算页仍按旧完成日期显示。
+     · 【P2 移动端静默失效】移动端项目卡片缺 data-company，updateTagByCard /
+       toggleMProjTypeByCard 直接 return（改标签/勾选类型完全无反应）。卡片补 data-company，
+       内联 onclick 里的公司名改为 this 传递。
+     · 【P2 XSS/取错值】标签与模板名未转义写入 <option value>；提成模板 key 裸插内联 JS；
+       移动端卡片 onclick 拼公司名。全部改为 escAttr 转义 + data-* 承载。
+     · 【P2 导入白屏】importData 整体替换 appData 且不补结构，导入旧备份后进页面即崩。
+       新增结构补全与类型兜底。
+     · 【P2 性能】getProjectName 每次全量重建项目数组（日志多时 O(n²)）。改为按数据版本
+       缓存索引（saveData 递增 _dataVersion 失效）。
+     · 【P2 重复定义】closeModal 在文件里定义两次，改错位置会静默失效。已去重。
+     · 【P2 缓存写失败】saveData 的 setItem 无 try，配额写满会打断调用链。已加 try。
+     · 【P2 快照互串】loadLatestSnapshot 只取全局最新，多设备会互相套用对方快照。
+       改为优先取本设备快照，没有再回退全局最新。
+     · 【P2 列自适应】tasks.completed_date 若云端已加列则一并上传（先探测，缺列自动不携带）。
+     · 【P2 取消语义】同公司同模板多项目（标签不同）时"取消勾选"二义，改为提示到总表按标签处理。
+
+     v21.25 修复（全量代码审查第二批）：
+     · 【P0 存储型 XSS】报告模板的 contenteditable 内容原样以 innerHTML 存进
+       appData.reportContents / reportHistory 并随快照进云端 —— 粘贴 <img src=x onerror=...>
+       后任何设备打开「📚 历史」都会执行任意 JS。现改为：输入统一存 textContent(innerText)；
+       渲染统一走 reportContentToSafeHtml()（DOMParser 惰性解析 → 纯文本 + <br> 后重新转义）。
+       历史里已存的 HTML 内容同样被安全显示，不再有执行风险。
+     · 【P1 金额被清零】syncSettlementsWithProjects 里"缺提成模板"与"模板金额为 0"都退化成
+       {total:0, ratios:[]}，导致删除提成模板后，已有结算的已付分期被整条重建为空、
+       settledAmount 归零（历史收款凭空消失）。现区分 cfgMissing：缺配置时只同步
+       项目名/标签/完成日期，绝不动 totalCommission / installments / settledAmount。
+     · 【P1 取消完成无效】上传前的云端完成态合并只做"false→true"单向 OR，网页端把任务勾掉
+       后又被云端 true 顶回来。现新增本地改动标记 _doneAt（仅本地、TTL 10 分钟）：
+       有新鲜本地改动时以本地为准（允许 false 覆盖云端 true），否则以云端为权威双向同步；
+       上传成功即清除标记；拉取时先 capture/restore，避免一次拉取把用户刚做的改动静默回滚。
+     · 快照 payload 会剔除 _doneAt（避免别的设备误判自己有待上传改动）。
+
+     v21.24 修复（全量代码审查第一批：日期时区 / id 计数 / XSS / 渲染容错）：
+     · 【P0 日期偏移】toISOString() 走 UTC，在 UTC+8 下所有"今天"在 00:00-08:00 会被记成
+       前一天；`new Date(y,m,1).toISOString()` 取月首更是 100% 退一天（09-01 → 08-31），
+       导致"本月/下月"分配任务、完成日、归档日、日志日期、结算期全部错位。新增
+       fmtLocal()/fmtLocalYM() 本地日期函数，全站 46 处 toISOString().split('T')[0] 已替换。
+     · 【P0 id 回退】applySnapshotPayload / 分表拉取里 `appData._idCounter = maxId` 改为
+       Math.max(旧值, maxId) 只增不减 —— 快照越旧值越小，回退后会复用云端已占用的 id，
+       upsert 按 conflict:'id' 会顶掉别人的行（历史"第二个任务替换第一个"同源漏洞）。
+     · 【P0 XSS】PC 项目总表把公司名裸插进内联 onchange（含 ' 截断 JS、含 " 闭合属性可注入）。
+       改为 data-company + data-tid 读值，事件与数据分离；新增 escAttr() 转义属性引号。
+     · 【P1 渲染容错】renderPage 加统一 try-catch，任一页面渲染抛错（如某条日志 date 为空
+       触发 localeCompare 报错）不再让"点菜单没反应"，改为渲染可见错误提示。
+     · 加固 workLogs / 项目总表的 localeCompare 排序，date/company 为空不再抛错。
+
+     v21.23 追加修复（用户 9-12 反馈：保存工作日志后显示同步成功，但再添加日志时之前的日志消失）：
+     · 【P0 数据丢失】拉取工作日志原为 `appData.workLogs = 云端.map(...)` 整体覆盖。只要本次
+       上传没把新日志写进云端（上传失败/仍在防抖/整批被外键拒绝），下一次拉取就用云端旧数据
+       把本地新日志整批抹掉。改为 mergeWorkLogsFromCloud() 按 id 合并：云端有→采用云端版本；
+       本地有而云端没有→保留本地（多为未上传成功的新日志）；云端返回空而本地非空→判定为查询
+       异常，保留本地不丢数据。快照分支与分表分支两处均已替换。
+     · 【P0 上传整批失败】PostgREST 的 upsert 是整批事务：只要有一条日志的 project_id 违反
+       work_logs_project_id_fkey（实测 409 insert or update ... violates foreign key constraint），
+       整批日志都写不进去。现新增 upsertRowsOneByOne() 降级重试——批量失败后退化为逐条写入，
+       能写多少写多少，坏记录单独报错，不再拖垮整批。
+     · 【P1 静默丢弃】上传前原本把"关联项目不在主表"的日志直接 filter 掉，该日志永远同步不上。
+       改为把 project_id 置 null 后上传，内容一个字不丢且必定能写进云端（并打印告警）。
+     · 【P1 假成功提示】addWorkLog 无条件弹"日志已保存并同步"，实际同步还在后台且可能失败。
+       改为：先本地落盘 → 显式 syncToSupabase() → 按真实结果二次提示成功/失败原因。
+     · 【P1 草稿丢失】选择/取消关联项目、自动同步刷新都会重建整个日志卡片 DOM，导致用户已输入
+       未保存的正文被清空。新增 _captureLogDraft/_restoreLogDraft/safeRenderPage：重绘前后保住
+       草稿，并恢复原焦点与 TEXTAREA 光标位置。
+     · 【P1 必须强刷】startAutoSync 原为"检测到正在输入就跳过 renderPage"，用户停在输入框时
+       自动同步拉到了新数据也刷不出来，只能 Ctrl+Shift+R。改用 safeRenderPage 后照常刷新且
+       不打断输入，连带解决"数据更新必须手动强刷"的问题。
+
+
+     v21.16 追加修复（用户 9-9 截图反馈：移动端日历视图右侧两处溢出）：
+     · 根因：.cal-card / .cal-toolbar / .fc-calendar-container 在移动端 flex 链路上
+       min-width:auto，被日历表格/工具栏子元素撑宽，导致卡片整体超出视口右侧，
+       出现白条/可横向滚动。
+     · 修复：移动端给 .cal-card / .cal-toolbar / .fc-calendar-container 加 min-width:0、
+       width/max-width:100%、box-sizing:border-box；覆盖 #calCompanyFilter 的 inline width
+       让其参与 flex 收缩；给 FullCalendar 表格加 table-layout:fixed 并允许事件标题换行，
+       防止表格内容撑破容器；.fc-calendar-container 保留 overflow-x:auto 作为最后防线。
+
+     v21.17 代码核查修复（用户要求"再核查所有代码"：静态分析 + 双 Agent 分模块审查 + 人工验证）：
+     · 【P1 数据丢失】项目总表公司拖拽：类型筛选激活时隐藏公司不渲染 <tr>，原 onEnd 直接
+       appData.companies = newOrder 会永久删除隐藏公司。改为以原数组为基准仅重排可见公司，
+       隐藏公司保持原相对顺序。
+     · 【P1 崩溃】移动端项目总表：公司名含 ' / " 时，内联 onclick 字符串被引号截断且 id 不一致
+       导致卡片点不开/报错。改为用循环索引作稳定 id，公司名存 data-company，事件从 dataset 读取。
+     · 【P0/P1 崩溃】syncSettlementsWithProjects 假设 installments/ratios 必存在，legacy/导入/手动
+       结算记录缺字段会整页白屏。已对所有 installments/ratios 访问加 || [] 兜底。
+     · 【P1 崩溃】editSettlement 渲染旧分期记录时 inst.amount/inst.ratio 可能缺失导致 toFixed 抛错，
+       已加 (inst.amount||0)/(inst.ratio||0) 兜底。
+     · 【P2 隐患】getNextId 及三处 id 计数器原不含 archived/shelved/terminated 的 projectData.id，
+       恢复归档可能生成碰撞 id 被云端 upsert 覆盖。现已一并纳入扫描。
+     · 【P2 隐患】初始化 loadData 读开关用 JSON.parse 无保护，localStorage 损坏会白屏。已加 try-catch。
+
+     v21.20 追加修复（用户 9-11 反馈：桌面看板勾选完成，网页自动上传把完成态覆盖回未完成）：
+     · 【P0 崩溃】syncToSupabase 上传 settlements 时按 project_id dedupe，但 pkey(id) 仍要求唯一。
+       历史数据可能存在"两个不同 project_id 的 settlement 恰好 id 相同"（旧 getNextId 未扫
+       描归档/搁置/终止项目时生成碰撞 id），导致 `duplicate key value violates unique constraint
+       "settlements_pkey"` 整批 409 失败。本版在 syncToSupabase 与 syncSettlementsWithProjects
+       两端都补一道按 id 去重（_manual=true 优先），确保 settlementsData 上传前无重复 pkey。
+     · 【P0 根因】getNextId 扫描范围漏掉 archived/shelved/terminated 里的 projectData.id，
+       导致 _idCounter 偏小，新生成的 settlement id 与归档项目 id 撞车。v21.19 改为显式
+       提取 projectData 后再扫描，彻底消除 id 碰撞源头。
+     · 【P1 多实例警告】initSupabase 每次刷新都新建 supabase-js GoTrueClient，触发
+       `Multiple GoTrueClient instances detected` 警告，并可能在同一 storage key 下产生
+       并发未定义行为。v21.19 加守卫：已存在有效 client 直接复用。
+     · 【P1 PWA 图标 404】manifest.json 引用的 icon-192.png/icon-512.png 从未部署，
+       浏览器控制台报 GET 404。已生成 #1a3a5c 主题色 + 白色"工"字的 192/512 PNG。
+     · renderHome"今天要处理"：原 _moreCount 只算"有日期任务"超出 6 条的部分，把"无日期但重要"
+       任务吞掉——列表显示 6 条但"+N 更多"少算。改为以 slice 前的候选数组为基准，_moreCount =
+       _todayCandidates.length - _todayList.length，让无日期任务超过 6 条的部分也正确计入。
+     · editLog 弹窗的 ✕ 关闭按钮原 HTML 里没绑 onclick（确认了 Agent 报告是真的），只能靠取消
+       按钮/背景关闭。给 button 加 id="editLogCloseBtn" 并在 createModal 后追加 addEventListener 关闭。
+
+     v21.22 追加修复（用户 9-11 反馈：桌面看板勾选完成，网页工作台不显示完成）：
+     · 【P0 数据滞后】根因：loadFromSupabase 快照分支里"项目合并 + 去重 + 任务重建"全包在同一个
+       try/catch(e3) 中。若项目/去重任一环节抛错，异常被 e3 静默吞掉并直接 return，导致任务重建
+       （appData.tasks = pfTasks 即云端 true）被跳过，appData.tasks 停留在陈旧快照的 completed=false，
+       网页"已分配的任务 / 今日待办"迟迟不显示完成——而云端 tasks 表其实早已是 true。
+     · 修复：新增 reconcileTasksFromCloud(cloudTasks) 单调合并函数（云端 completed=true 时本地必为 true，
+       绝不回退，并补回云端有而本地缺失的任务行）；在快照分支与旧版分表分支两处"合并完 / 落盘前"
+       无条件调用，且独立 try/catch 包裹。无论上方合并是否异常，任务完成态都由云端 tasks 表兜底修正。
+     · 效果：桌面看板勾选完成 → 云端 tasks.completed=true → 网页任意一次同步/刷新后必显示 ✅完成。
+
+     v21.20 追加修复（用户 9-11 反馈：桌面看板勾选完成，网页自动上传把完成态覆盖回未完成）：
+     · 【P0 数据回退】根因：桌面看板勾选完成 → PATCH 云端 tasks.completed=true（成功）；但网页工作台
+       30s 自动上传时，syncToSupabase 开头的 mergeCloudStateBeforeUpload 一旦因网络/权限波动抛错会被
+       try/catch 静默吞掉，网页随即用本地陈旧 completed=false 把整行 upsert 回云端 → 云端变 false →
+       桌面看板自动同步（load_data 读 tasks 表）被还原成"未完成"，网页刷新也显示未完成（用户 1b 现象）。
+     · 修复：在 syncToSupabase 中把任务完成态改为"云端 OR 本地"的独立单调合并——merge 之后、映射上传前
+       再读一次云端 tasks(completed)，只要云端已是完成就强制本地 completed=true 并落地 localStorage，
+       从而网页自动上传绝不会把看板刚勾选的完成态回退。该合并独立于原 merge，即使原 merge 抛错也生效。
+     · 桌面端联动：_sync_task_to_cloud 的 tasks PATCH 现同时回写 completed_date，使网页侧能拿到完成日期，
+       避免日历/统计显示错位。
+
+     v21.15 追加修复（用户 9-9 截图反馈的 8 项移动端/PC 样式问题）：
+     · 任务分配 PC 顶部"周期"下拉框改成与按钮同高的圆角白底样式，消除默认浏览器 select 的
+       突兀风格。
+     · 移动端项目总表：把"新增/批量导入/颜色设置"按钮与"全部类型"下拉框合并到同一行，
+       避免下拉框独占一行。
+     · 移动端任务分配节点行距：根治"进行中"节点行距异常——给 .m-task-node-status.progress
+       重置 Bootstrap .progress 组件带来的 height/margin/overflow/box-shadow，使进行中/未开始
+       /已完成三态行高完全一致。
+     · 移动端工作日志："关联项目"下拉框与"日期"输入框合并为一行。
+     · 移动端结算管理：统计摘要四指标改为"两两一行"（2×2 网格）。
+     · 移动端结算筛选：搜索/类型/起止日期/筛选/清除改成真正单行不滑动，起止日期并为一个
+       组合 pill，点击两个独立 date 输入分别选择开始/结束日期。
+     · 移动端数据填报：把"+ 年"按钮与年份下拉框合并到同一行。
+     · 移动端报告模板编辑器：取消预览区 max-height 限制，让预览卡片撑满剩余高度，减少
+       底部空白。
+
+     v21.14 追加修复（用户 9-9 反馈的 8 项）：
+     · 工作日志：保存后默认取消关联项目（不再保留上次选择的项目）；支持编辑日期（当天
+       忘记写可补/改期，新增日期输入框 + editLog 弹窗双字段）。
+     · 移动端颜色设置不可用：弹窗内容长时底部"保存/取消"被挤出可视区。修复：操作按钮
+       区 position:sticky 固定在弹窗底部，始终可点。
+     · 任务分配项目卡片节点行距：统一 .m-task-node-row/(status/name) 的 min-height 与
+       line-height，消除"进行中"节点行距异常过大的问题。
+     · 日历事件颜色按任务全局序号轮换（不再按模板，避免连续任务同为红色）。
+     · 结算管理：筛选区(搜索/类型/日期/筛选/清除)单行紧凑横向可滚动；统计摘要
+       (项目数/总提成/已结算/待结算) 单行/两行自适应。
+     · 移动端项目看板筛选区：收紧搜索框宽度与下拉最大宽，消除单行溢出。
+
+     v21.13 追加修复（移动端 UI 紧凑化 + 任务 id 碰撞根治）：
+     · 【重要】连续两次分配任务后"第二个替换掉第一个"。根因：getNextId() 直接 _idCounter++，
+       若计数器被某条加载/快照路径置为 NaN 或低于实际最大值，会生成相同 id（如 id_NaN）；
+       云端 tasks 表按 conflict:'id' upsert，两条相同 id → 后者覆盖前者 → 只剩一条。
+       修复：getNextId() 从真实数据重算最大序号并防 NaN，彻底规避 id 碰撞。
+     · "今日要处理"标题被挤压只剩一半。根因：主内容区是有界高度 flex 列，today-todo-card
+       默认 flex-shrink:1 被压扁裁切。修复：移动端卡片组统一 flex-shrink:0，按内容撑开。
+     · 项目看板筛选区（类型/状态/搜索/新建）由两行合并为一行。
+     · 任务分配筛选取(全部类型/本周/分配任务/颜色设置)由两行合并为一行，全部类型不再占整行。
+     · 项目卡片展开的节点列表可滚动查看全部，不再被裁切。
+
+     v21.12 追加修复（数据一致性漏洞）：
+     · 【重要】看板修改节点状态后显示"同步成功"，但任务分配页对应节点状态不同步、
+       切回看板修改丢失（回滚）。根因：syncToSupabase 上传成功后无条件
+       await loadFromSupabase()，用云端旧数据/旧快照整体覆盖本地 appData，
+       把用户刚改的节点状态覆盖回去（任务分配页读的也是被覆盖后的 nodes，故显示旧状态）。
+     · 修复：上传成功后不再回读覆盖本地 appData（清除待上传标记 + 可选创建版本快照 +
+       更新状态）；需要"以云端为准"的拉取，统一由 manualSync()（手动同步）与
+       startAutoSync()（30s 定时同步）显式调用 loadFromSupabase()。
+     · 保证只朝单向"本地修改 → 云端"，杜绝"上传后再被云端/快照覆盖回滚"。
+
+     v21.11 追加修复：
+     · 移动端首页"今天要处理"标题加 line-height，防止视觉上被挤压截断。
+     · 移动端项目看板筛选/搜索/新建按钮压缩到 1~2 行（新建移入 m-filter-bar）。
+     · 移动端日历视图筛选下拉框改单行横排。
+     · 移动端日历容器从固定 58vh 改为自适应高度，FullCalendar 在窄屏用 height:'auto'
+       + fixedWeekCount:false，消除底部额外网格溢出。
+     · 已完成任务在日历上最多显示到完成日；缺失完成日时按今天截断，并从云端同步
+       完成状态时同步修正 endDate。
+
+     v21.10 追加修复：
+     · 日历视图月网格错乱（日期竖排成单列）：移除对 .fc-view/.fc-view-container/
+       .fc-day-grid-container/.fc-day-grid 的 display/height 覆写，避免破坏
+       FullCalendar 3 原生 table 布局；将 .fc-day-top 的 display:flex 改回
+       text-align:center，让日期在单元格内居中而不破坏单元格。
+
+     本次变更（仅 CSS，JS / DOM / 数据逻辑零改动）：
+     · 移动端显示逻辑与 PC 端分离重写：PC 端 = 基础样式（>768px 自然生效），
+       移动端 = 独立覆写层 @media (max-width:768px)，按 10 个分区组织：
+       骨架布局 / 导航 / 头部 / 卡片看板 / 表格 / 表单按钮 / 弹窗 / 日历 / 工具页 / 小屏
+     · 新增小屏补充层 @media (max-width:480px)
+     · 汉堡按钮改 44×44 触控区；侧边栏打开用纯 CSS box-shadow 9999px 模拟全屏遮罩
+       （不拦截点击，原「点外部关闭」逻辑照常工作，JS 未改）
+     · 输入框强制 16px 防 iOS 聚焦自动放大；按钮触控高度 30~44px
+     · 头部操作区改单行横滑并隐藏时钟腾空间；适配 iPhone 底部安全区
+     · 弹窗限高 92vh 防溢出；表格/筛选标签保留横滚滑动
+     冻结列（freeze-enabled）规则原样保留，未被移动层覆盖。
+
+     --- 2026-09-06 追加修复（云端缺失横幅根因）---
+     · 拉取云端项目时原来用白名单 p.status === 'active' || 'done' 过滤，
+       但工作台自己就把 p.status 维护为 pending/progress/done
+       （p.status = calcStatus(p.nodes)），上传也照实写这个值。
+       导致所有"未开始/进行中"项目在每次拉取后从本地消失，
+       反复触发 v2 的"云端缺失"横幅。
+     · 修复：快照路径(约 939 行)与分表路径(约 1117 行)两处，
+       改为反向排除 archived/shelved/terminated（这三种由各自分支单独处理），
+       其余状态全部保留。
+     ============================================================ -->
+<!-- ============================================================
+     v2-fixed (fix_project_deletion_v2)  2026-08-24
+     修复：项目总表项目被云端同步反复删除的问题
+     · 移除上传时“云端多余项目”物理删除分支（防误删的核心）
+     · 任务删除改为墓碑机制（只删用户明确删除的任务）
+     · 上传部分失败时明确报错，不再伪装成功
+     · 拉取前预检云端数据，异常/为空时中止同步保留本地
+     · 同步后项目缺失检测 + 横幅警告 + 一键恢复同步前备份
+     基线：C:/Users/zty/Desktop/workbench-index.html（原文件未改动）
+     ============================================================ -->
+<!--WB-END-OF-FILE-->
 </body>
 </html>
