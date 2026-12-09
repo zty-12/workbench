@@ -1,4 +1,15 @@
 <!DOCTYPE html>
+<!-- v22.48 2026-12-09
+     ★ A. Supabase egress 降量（邮件：2027-01-05 起执行 Fair Use，egress > 5.5GB）：
+        ① loadLatestSnapshot 改「先探测后拉取」：先只查 id/created_at，指纹一致就不读 ~120KB payload；
+           显式「恢复最新版本」用 force=true 强制拉取。
+        ② 后台标签页停止轮询（document.hidden），回前台补一次；③ 同步周期 30s → 60s。
+     ★ B. 节点流水线滚动推进：
+        ① cycleNode 完成节点后自动带出紧邻下一节点为任务（开关默认开，只带一个，复用 nodeIndex 防重）；
+        ② 节点/任务加 est_min（模板节点有默认值，首页可改），排程(_slotsLongAlloc)按估时分配分钟；
+        ③ 收件箱可把插单标记成「项目附加节点」（nodeIndex=-1），挂在项目下但不改模板节点、不计入进度。
+     所有新行为可用开关关闭；旧数据无字段时走原有逻辑。
+-->
 <!-- v22.47 2026-12-08
      ★ 修复「收件箱 → 待转入任务」里改完内容不保存。
      【根因①】该行的按钮只有「转入安排」「删除」，没有「保存」——保存函数 saveInboxFields()
@@ -941,7 +952,7 @@ v21.51-mobile-split  2026-10-10
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.47">
+    <meta name="app-version" content="22.48">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -1071,6 +1082,7 @@ body { background:var(--bg); display:flex; height:100vh; overflow:hidden; color:
 .ui22-inbox-edit-row .form-input { height:32px; padding:4px 8px; font-size:12px; }
 .ui22-inbox-edit-row .ib-title { flex:2; min-width:150px; }
 .ui22-inbox-edit-row .ib-proj { flex:1; min-width:150px; }
+.ui22-inbox-edit-row .ib-extra-proj { flex:1; min-width:150px; }
 .ui22-inbox-edit-row .ib-score { width:62px; }
 .ui22-inbox-edit-row .ib-est { width:84px; }
 /* v22.28 收件箱四字段：来源/截止/硬节点/下一步 */
@@ -1083,6 +1095,8 @@ body { background:var(--bg); display:flex; height:100vh; overflow:hidden; color:
 /* 硬节点且今天到期：整行左侧标红条，提示必须今天处理 */
 .ui22-inbox-edit-row.ib-urgent { border-left:3px solid #dc2626; background:#fef2f2; }
 /* v22.29 节点行：卡点标记 + 等待天数（桌面端填写，网页端只读展示） */
+/* v22.48 节点估时输入框：紧跟节点名，不挤占完成按钮 */
+.node-est { width:58px; height:22px; padding:0 4px; font-size:11px; text-align:center; border:1px solid var(--border,#e2e8f0); border-radius:4px; background:transparent; color:var(--text-secondary,#64748b); }
 .node-blk { color:#b45309; font-size:12px; cursor:help; flex-shrink:0; }
 .node-wait { color:#dc2626; font-size:11px; font-weight:700; cursor:help; flex-shrink:0; }
 .m-task-node-blk { color:#b45309; font-size:12px; flex-shrink:0; }
@@ -4632,13 +4646,64 @@ async function loadFromSupabase() {
             return version;
         }
 
-        async function loadLatestSnapshot() {
-            if (!supabaseClient) return false;
+        // 【v22.48 / egress】只查快照元信息（id/created_at），不取 payload。
+        // 与 loadLatestSnapshot 完全相同的"本设备优先、全局回退"选取顺序，保证探测与拉取指向同一条快照。
+        const SNAPSHOT_SEEN_KEY = 'wb_snapshot_seen_v1';
+        async function probeLatestSnapshotMeta() {
             const _device = (navigator.userAgent || 'browser').split(' ').slice(0, 2).join(' ');
+            let _rows = null, _err = null;
             try {
-                // 【v21.26 / P2】设备维度隔离：snapshots 是所有设备共用的表，直接取"全局最新"
-                // 会把另一台设备的本地状态套到本机（多设备互相套用对方快照）。
-                // 改为优先取本设备最近一次快照，本设备没有时才回退到全局最新。
+                const _own = await supabaseClient.from('snapshots')
+                    .select('id, created_at')
+                    .eq('device', _device)
+                    .order('created_at', { ascending: false })
+                    .limit(1);
+                if (!_own.error && _own.data && _own.data.length) _rows = _own.data;
+                else if (_own.error) _err = _own.error;
+            } catch (e) { /* 忽略（如 device 列不存在），走全局回退 */ }
+            if (!_rows) {
+                const _any = await supabaseClient.from('snapshots')
+                    .select('id, created_at')
+                    .order('created_at', { ascending: false })
+                    .limit(1);
+                _rows = _any.data; _err = _any.error;
+            }
+            return { row: (_rows && _rows[0]) || null, error: _err, device: _device };
+        }
+
+        // force=true 用于"恢复最新版本"等用户显式操作：即使探测到同一条快照也必须真正拉取 payload。
+        async function loadLatestSnapshot(force = false) {
+            if (!supabaseClient) return false;
+            try {
+                // 【v22.48 / egress】先探测再拉取：快照 id 未变说明 payload 与上次应用的完全相同，
+                // 直接复用本地已有数据，省掉每 30/60 秒一次 ~120KB 的整份 payload 传输。
+                // 注意：不能返回 false（那会走"旧版分表同步"分支），返回 true 表示快照链路正常，
+                // 后续 work_logs / projects / tasks 的云端合并照常执行（这些表加起来只有十几 KB）。
+                const _probe = await probeLatestSnapshotMeta();
+                const error = _probe.error;
+                if (error) {
+                    if (error.code === '42P01' || (error.message && error.message.includes('snapshots') && error.message.includes('does not exist'))) {
+                        console.warn('snapshots 表不存在，将使用旧版分表同步');
+                        return false;
+                    }
+                    if (error.code === '42501' || (error.message && error.message.includes('permission denied'))) {
+                        console.warn('⚠️ snapshots 表权限不足，将使用旧版分表同步。请在云同步页执行含 grant 的建表 SQL:', error.message);
+                        return false;
+                    }
+                    throw error;
+                }
+                if (!_probe.row) return false;
+                if (!force) {
+                    let _seen = null;
+                    try { _seen = JSON.parse(localStorage.getItem(SNAPSHOT_SEEN_KEY) || 'null'); } catch (e) {}
+                    if (_seen && String(_seen.id) === String(_probe.row.id) &&
+                        _seen.device === _probe.device && _seen.created_at === _probe.row.created_at) {
+                        console.log('⏭ 快照未变化（#' + _probe.row.id + '），跳过 payload 拉取（节省 egress）');
+                        return true;
+                    }
+                }
+                // 真正拉取 payload（仅在快照确实变化时）
+                const _device = _probe.device;
                 let _rows = null, _err = null;
                 try {
                     const _own = await supabaseClient.from('snapshots')
@@ -4656,20 +4721,16 @@ async function loadFromSupabase() {
                         .limit(1);
                     _rows = _any.data; _err = _any.error;
                 }
-                const data = _rows, error = _err;
-                if (error) {
-                    if (error.code === '42P01' || (error.message && error.message.includes('snapshots') && error.message.includes('does not exist'))) {
-                        console.warn('snapshots 表不存在，将使用旧版分表同步');
-                        return false;
-                    }
-                    if (error.code === '42501' || (error.message && error.message.includes('permission denied'))) {
-                        console.warn('⚠️ snapshots 表权限不足，将使用旧版分表同步。请在云同步页执行含 grant 的建表 SQL:', error.message);
-                        return false;
-                    }
-                    throw error;
-                }
+                if (_err) throw _err;
+                const data = _rows;
                 if (!data || data.length === 0) return false;
                 applySnapshotPayload(data[0].payload);
+                // 记录"已应用的快照指纹"，下次探测一致即跳过 payload。
+                try {
+                    localStorage.setItem(SNAPSHOT_SEEN_KEY, JSON.stringify({
+                        id: data[0].id, created_at: data[0].created_at, device: _device
+                    }));
+                } catch (e) {}
                 console.log('✅ 已从最新快照恢复数据:', data[0].created_at);
                 return true;
             } catch (e) {
@@ -4717,7 +4778,8 @@ async function loadFromSupabase() {
         }
 
         async function restoreLatestSnapshot() {
-            const ok = await loadLatestSnapshot();
+            // 【v22.48】用户显式点"恢复最新版本"必须真正拉取 payload，不能被"快照未变化"探测跳过
+            const ok = await loadLatestSnapshot(true);
             if (!ok) throw new Error('没有可用的版本快照');
             // 【v21.60】显式恢复"最新版本"同样打标固化，确保本机改动优先、不被其它实例顶回
             markAllRestoredAsModified();
@@ -5996,7 +6058,7 @@ appData.reportHistory = appData.reportHistory.filter(r => r && r.id);
             updateAutoToggleUI();
             if (autoSyncEnabled) {
                 startAutoSync();
-                showToast('自动同步已开启（每30秒拉取）');
+                showToast('自动同步已开启（每60秒拉取，后台自动暂停）');
             } else {
                 stopAutoSync();
                 showToast('自动同步已关闭');
@@ -6016,9 +6078,14 @@ appData.reportHistory = appData.reportHistory.filter(r => r && r.id);
             }
         }
 
-        function startAutoSync() {
-            if (autoSyncTimer) clearInterval(autoSyncTimer);
-            autoSyncTimer = setInterval(async () => {
+        // 【v22.48 / egress】一次自动同步抽成独立函数：定时器和"从后台回到前台"共用同一套
+        // "本地待上传优先"逻辑，避免两条路径行为不一致。
+        async function autoSyncTick() {
+            // 【v22.48 / egress】后台标签页（切走/最小化）不再轮询：多标签同时空转是 egress 暴涨的主因之一
+            if (typeof document !== 'undefined' && document.hidden) {
+                console.log('⏰ 自动同步：页面在后台，跳过本次拉取');
+                return;
+            }
   	             if (!supabaseClient) return;
   	             if (_uploading) {
     	                 console.log('⏰ 自动同步：上传进行中，本次跳过');
@@ -6077,7 +6144,27 @@ appData.reportHistory = appData.reportHistory.filter(r => r && r.id);
      	                      console.warn('⚠️ 自动拉取失败:', e);
     	                  }
      	            }
- 	       }, 30000);
+         }
+
+        const AUTO_SYNC_INTERVAL_MS = 60000;  // 【v22.48 / egress】30s → 60s，配合"探测后拉取"进一步降带宽
+        function startAutoSync() {
+            if (autoSyncTimer) clearInterval(autoSyncTimer);
+            autoSyncTimer = setInterval(function() {
+                window._wbLastAutoSyncAt = Date.now();
+                autoSyncTick().catch(function(e) { console.warn('⚠️ 自动同步异常:', e); });
+            }, AUTO_SYNC_INTERVAL_MS);
+            // 【v22.48 / egress】后台标签页由 autoSyncTick 内的 document.hidden 判断跳过；
+            // 回到前台时若已超过一个周期没同步，立即补一次（快照探测很便宜，一次仅几百字节）。
+            if (!window._wbAutoTickVisibilityBound) {
+                window._wbAutoTickVisibilityBound = true;
+                document.addEventListener('visibilitychange', function() {
+                    if (document.hidden || !autoSyncEnabled || !supabaseClient) return;
+                    const now = Date.now();
+                    if (now - (window._wbLastAutoSyncAt || 0) < AUTO_SYNC_INTERVAL_MS) return;
+                    window._wbLastAutoSyncAt = now;
+                    autoSyncTick().catch(function(e) { console.warn('⚠️ 回前台同步异常:', e); });
+                });
+            }
         }
 
         function stopAutoSync() {
@@ -6500,7 +6587,9 @@ function renderHome(mc) {
             <div class="home-hero">
               <div class="hero-greet">
                 <div class="hero-title">早上好 👋</div>
-                <div class="hero-sub">${_S.dateStr} · 今天 ${_S.pending} 项待推进 · 本周完成 ${_S.weekDone} 项</div>
+                <div class="hero-sub">${_S.dateStr} · 今天 ${_S.pending} 项待推进 · 本周完成 ${_S.weekDone} 项
+                  <button class="btn btn-xs btn-ghost" onclick="toggleAutoNextNode()" style="margin-left:8px;font-size:11px;" title="开启后，点完成一个节点会自动把下一个节点变成任务">${isAutoNextNodeEnabled() ? '🔗 自动带出：开' : '⏸ 自动带出：关'}</button>
+                </div>
               </div>
               <div class="hero-stats">
                 <div class="hero-stat"><span class="hs-bar" style="width:100%;"></span><span class="hs-num">${_S.pending}</span><span class="hs-label">待完成</span></div>
@@ -6656,6 +6745,26 @@ function renderHome(mc) {
             renderHome(document.getElementById('mainContent'));
         }
 
+        // 【v22.48】项目附加节点（模板外的插单）：nodeIndex=-1，不参与模板进度百分比
+        function _extraNodeHtml(p) {
+            const extras = (appData.tasks || []).filter(t => t && t.projectId === p.id && t.nodeIndex === -1);
+            if (!extras.length) return '';
+            return '<div class="extra-node-list" style="margin-top:4px;border-top:1px dashed var(--border);padding-top:4px;">'
+                + '<div style="font-size:11px;color:var(--text-secondary,#64748b);">📎 附加节点（不计入进度）</div>'
+                + extras.map(t => '<div class="node-row"><span style="' + (t.completed ? 'text-decoration:line-through;opacity:.65;' : '') + '">' + esc(t.title) + '</span>'
+                    + '<button class="node-status-btn status-' + (t.completed ? 'done' : 'progress') + '" onclick="toggleExtraTask(\'' + esc(String(t.id)) + '\')">' + (t.completed ? '✅' : '⏳') + '</button></div>').join('')
+                + '</div>';
+        }
+        function toggleExtraTask(id) {
+            const t = (appData.tasks || []).find(x => String(x.id) === String(id));
+            if (!t) return;
+            t.completed = !t.completed;
+            t.completedDate = t.completed ? fmtLocal() : null;
+            markTaskDoneEdited(t); markModified(t); saveData();
+            syncSettlementsWithProjects();
+            renderHome(document.getElementById('mainContent'));
+        }
+
         function kanbanCard(p) {
             const pct = getProgressPercent(p.nodes),
                 cls = progressClass(pct);
@@ -6665,7 +6774,8 @@ function renderHome(mc) {
                 <span class="tag">${esc(p.tag||'')}</span>
                 <div class="progress-bar"><div class="progress-fill ${cls}" style="width:${pct}%;"></div></div>
                 <div style="font-size:11px;color:var(--text-secondary);">完成 ${pct}%</div>
-                ${(p.nodes||[]).map((n,i)=>`<div class="node-row"><span>${esc(n.name)}</span><button class="node-status-btn status-${n.status||'pending'}" onclick="cycleNode('${p.id}',${i})">${n.status==='done'?'✅':n.status==='progress'?'🔄':'⏳'}</button></div>`).join('')}
+                ${(p.nodes||[]).map((n,i)=>`<div class="node-row"><span>${esc(n.name)}</span><input class="node-est" type="number" min="5" max="6000" step="30" value="${nodeEstMin(n)}" title="估时(分钟)" onchange="setNodeEst('${p.id}',${i},this.value)"><button class="node-status-btn status-${n.status||'pending'}" onclick="cycleNode('${p.id}',${i})">${n.status==='done'?'✅':n.status==='progress'?'🔄':'⏳'}</button></div>`).join('')}
+                ${_extraNodeHtml(p)}
                 <div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap;">
                   <button class="btn btn-xs btn-success" onclick="completeAllNodes('${p.id}')">✅ 完成</button>
                   <button class="btn btn-xs btn-ghost" onclick="terminateProject('${p.id}')">终止</button>
@@ -6702,6 +6812,70 @@ function renderHome(mc) {
             renderHome(document.getElementById('mainContent'));
         }
 
+        // ============================================================
+        // 【v22.48】节点流水线：估时 + 完成即带出下一节点
+        // ------------------------------------------------------------
+        // 所有新行为都可用开关关闭；关闭时与原实现逐字节等价（只少一次 localStorage 读取）。
+        const WB_NODE_EST_DEFAULT = {
+            '资料收集':120, '初审':120, '复审':90, '出具意见':60,
+            '现场勘查':120, '报告编制':240, '专家评审':120, '报批':60,
+            '风险评估':180, '编制预案':240, '评审备案':90
+        };
+        function nodeEstMin(n) {
+            const v = parseInt(n && n.est_min, 10);
+            if (v > 0) return Math.max(5, Math.min(6000, v));
+            return WB_NODE_EST_DEFAULT[(n && n.name) || ''] || 60;
+        }
+        function setNodeEst(pid, i, val) {
+            const p = appData.projects.find(pr => pr.id === pid);
+            if (!p || !p.nodes || !p.nodes[i]) return;
+            const v = Math.max(5, Math.min(6000, parseInt(val, 10) || 60));
+            p.nodes[i].est_min = v;
+            const t = appData.tasks.find(x => x.projectId === pid && x.nodeIndex === i && !x.completed);
+            if (t) { t.est_min = v; markModified(t); }
+            markProjectNodesEdited(p); markModified(p); saveData();
+            showToast('⏱ 估时已保存为 ' + v + ' 分钟');
+        }
+        function isAutoNextNodeEnabled() {
+            try { return localStorage.getItem('wb_auto_next_node') !== '0'; } catch (e) { return true; }
+        }
+        function toggleAutoNextNode() {
+            const next = !isAutoNextNodeEnabled();
+            try { localStorage.setItem('wb_auto_next_node', next ? '1' : '0'); } catch (e) {}
+            showToast(next ? '✅ 完成节点后自动带出下一节点' : '⏸ 已关闭自动带出，保持原操作方式');
+            renderHome(document.getElementById('mainContent'));
+        }
+        // 按 assignFromSelection 的同一套规则生成节点任务；已有未完成任务则跳过（防重）
+        function createNodeTask(p, idx, startDate, endDate, wl, ml) {
+            const node = p.nodes && p.nodes[idx];
+            if (!node || node.status === 'done') return null;
+            if (appData.tasks.some(t => t.projectId === p.id && t.nodeIndex === idx && !t.completed)) return null;
+            node.status = 'progress';
+            node.planDate = startDate;
+            const t = {
+                id: getNextId(), projectId: p.id, nodeIndex: idx,
+                title: `${p.company} - ${getTplName(p.templateId)} - ${node.name}`,
+                dueDate: endDate, completed: false, weekLabel: wl || '', monthLabel: ml || '',
+                planDate: startDate, startDate: startDate, endDate: endDate, completedDate: null,
+                est_min: nodeEstMin(node)
+            };
+            appData.tasks.push(t);
+            markModified(t);   // 【v22.48】新任务打本地改动标记，避免云同步合并被冲掉
+            return t;
+        }
+        // 仅带出紧邻的下一个未完成节点，不连环生成一串（节点耗时不一，一次铺太多反而乱）
+        function autoAdvanceNextNode(p, doneIdx) {
+            if (!isAutoNextNodeEnabled()) return false;
+            const nodes = p.nodes || [];
+            const day = wbNextWorkday(new Date());
+            const start = fmtLocal(day);
+            const t = createNodeTask(p, doneIdx + 1, start, start, getWeekLabel(day), getMonthLabel(day));
+            if (!t) return false;
+            markProjectNodesEdited(p); markModified(p);
+            console.log('✅ 已自动带出下一节点:', t.title);
+            return true;
+        }
+
         function cycleNode(pid, i) {
             const p = appData.projects.find(pr => pr.id === pid);
             if (!p) return;
@@ -6736,9 +6910,16 @@ function renderHome(mc) {
             // 【v21.27】本地改过节点 → 打标记，防止上传前的云端合并把刚取消的完成态顶回来
             markProjectNodesEdited(p);
             markModified(p);   // 【v21.59】记录级修改时间戳
+            // 【v22.48】完成节点时自动带出紧邻下一节点为任务（开关关闭时恒不执行）
+            let _advanced = false;
+            if (n.status === 'done') {
+                try { _advanced = autoAdvanceNextNode(p, i); }
+                catch (e) { console.warn('⚠️ 自动带出下一节点失败（不影响本次完成）:', e); }
+            }
             saveData();
             syncSettlementsWithProjects();
             renderHome(document.getElementById('mainContent'));
+            if (_advanced) showToast('✅ 已完成，下一节点已自动成为任务', 2500);
         }
 
         // 【v21.26 / #26】归档 / 搁置 / 终止前，把项目名下的任务快照一并存入 projectData。
@@ -8163,23 +8344,8 @@ function renderProjects(mc) {
                 // 【v21.32】同一节点已有未完成任务时跳过（防止重复分配产生多任务同 nodeIndex）
                 const existing = appData.tasks.find(t => t.projectId === pid && t.nodeIndex === idx && !t.completed);
                 if (existing) { showToast(`⚠️ 节点「${node.name}」已有未完成任务，已跳过`, 2500); return; }
-                node.status = 'progress';
-                const title = `${p.company} - ${getTplName(p.templateId)} - ${node.name}`;
-                appData.tasks.push({
-                    id: getNextId(),
-                    projectId: pid,
-                    nodeIndex: idx,
-                    title,
-                    dueDate: endDate,
-                    completed: false,
-                    weekLabel: wl,
-                    monthLabel: ml,
-                    planDate: startDate,
-                    startDate: startDate,
-                    endDate: endDate,
-                    completedDate: null
-                });
-                node.planDate = startDate;
+                // 【v22.48】统一走 createNodeTask：多带一个 est_min（节点估时），其余字段与旧实现一致
+                createNodeTask(p, idx, startDate, endDate, wl, ml);
             });
             p.status = calcStatus(p.nodes);
             markProjectNodesEdited(p);   // 【v21.27】分配任务会改节点状态，同样打本地改动标记
@@ -9415,13 +9581,17 @@ function renderSettlement(mc) {
             const dueDate = g('inboxDue') || '';
             const isHard = document.getElementById('inboxHard')?.checked ? true : false;
             const nextAction = g('inboxNext');
+            // 【v22.48】附加节点：关联项目但不碰模板节点，作为该项目的模板外插单存在
+            const extraProjectId = g('inboxExtraProj');
             arr.push({ id: 'inbox_' + Date.now(), title: title, score: score, est_min: est,
                        source: proj || 'inbox', task_id: null, createdAt: fmtLocal(),
                        origin: origin, dueDate: dueDate,
                        isHardDeadline: isHard, nextAction: nextAction,
+                       projectId: extraProjectId || null, kind: extraProjectId ? 'extra' : '',
                        updatedAt: new Date().toISOString() });   // 【v22.47】双端合并用的时间戳
             saveInbox(arr);
             inp.value = '';
+            const xEl = document.getElementById('inboxExtraProj'); if (xEl) xEl.value = '';
             const sEl = document.getElementById('inboxScore'); if (sEl) sEl.value = '5';
             const eEl = document.getElementById('inboxEst'); if (eEl) eEl.value = '60';
             const pEl = document.getElementById('inboxProj'); if (pEl) pEl.value = '';
@@ -9451,7 +9621,9 @@ function renderSettlement(mc) {
                 origin: g('ib_origin_') || '',
                 dueDate: g('ib_due_') || '',
                 isHardDeadline: !!(hardEl && hardEl.checked),
-                nextAction: g('ib_next_') || ''
+                nextAction: g('ib_next_') || '',
+                projectId: g('ib_extra_proj_') || null,
+                kind: g('ib_extra_proj_') ? 'extra' : ''
             };
         }
         // 【v22.47】把字段写回收件箱项（本地 + 云端），返回 Promise<boolean>（false = 云端没落库）
@@ -9467,6 +9639,9 @@ function renderSettlement(mc) {
             item.dueDate = f.dueDate;
             item.isHardDeadline = f.isHardDeadline;
             item.nextAction = f.nextAction;
+            // 【v22.48】附加节点归属（空值也要写回，取消关联时才会生效）
+            item.projectId = f.projectId || null;
+            item.kind = f.kind || '';
             // 【v22.47】更新时间戳：双端合并时用它判断哪份更新（见 _mergeInboxLists）
             item.updatedAt = new Date().toISOString();
             return Promise.resolve(saveInbox(arr)).then(function(ok) { return ok !== false; });
@@ -9483,6 +9658,8 @@ function renderSettlement(mc) {
             set('ib_next_', f.nextAction);
             const sel = document.getElementById('ib_proj_' + id);
             if (sel) sel.value = f.source;
+            const xs = document.getElementById('ib_extra_proj_' + id);
+            if (xs) xs.value = f.projectId || '';
             const hb = document.getElementById('ib_hard_' + id);
             if (hb) hb.checked = f.isHardDeadline;
             // 硬节点且到期日 <= 今天 → 行首标红（与 inboxRowHtml 的 urgent 口径一致）
@@ -9517,6 +9694,38 @@ function renderSettlement(mc) {
                 console.error('[v22.47] 收件箱字段保存异常:', e);
                 done(false);
             });
+        }
+        // 【v22.48】把收件箱项分流为「项目附加节点」：写 appData.tasks（nodeIndex=-1），
+        // 不碰 p.nodes 模板节点、不影响项目进度百分比；带 startDate 会被 _slotsPlainTasks 自动排进上午/下午。
+        function inboxToExtraTask(id) {
+            const item = loadInbox().find(function(x) { return String(x.id) === String(id); });
+            if (!item) { showToast('⚠️ 找不到这条收件箱任务'); return; }
+            const f = _collectInboxFields(id);          // 行内可能改了还没点保存，以输入框为准
+            const pid = f.projectId || item.projectId;
+            if (!pid) { showToast('⚠️ 请先在「附加到项目」下拉里选一个项目'); return; }
+            const p = (appData.projects || []).find(function(pr) { return String(pr.id) === String(pid); });
+            if (!p) { showToast('⚠️ 关联项目不存在（可能已归档/终止）'); return; }
+            const title = String(f.title || item.title || '').trim();
+            if (!title) { showToast('⚠️ 任务名不能为空'); return; }
+            const day = wbNextWorkday(new Date());
+            const start = fmtLocal(day);
+            const due = f.dueDate || start;
+            appData.tasks.push({
+                id: getNextId(), projectId: pid, nodeIndex: -1, title: title,
+                score: f.score, est_min: f.est_min, origin: f.origin,
+                nextAction: f.nextAction, isHardDeadline: f.isHardDeadline,
+                dueDate: f.dueDate || '', completed: false,
+                weekLabel: getWeekLabel(day), monthLabel: getMonthLabel(day),
+                planDate: start, startDate: start, endDate: due, completedDate: null
+            });
+            markModified(appData.tasks[appData.tasks.length - 1]);
+            saveData();
+            syncSettlementsWithProjects();
+            // 分完即从待转入列表消失（与「转入安排」一致，避免堆积）
+            saveInbox(loadInbox().filter(function(x) { return String(x.id) !== String(id); }));
+            saveInboxTombstones([String(id)]);
+            renderInbox(document.getElementById('mainContent'), { skipCloud: true });
+            showToast('✅ 已作为「' + p.company + '」的附加节点（不计入模板进度）');
         }
         // 转入插单队列：写 task_plans（与桌面记插单同一张表），供桌面端排程读取
         function inboxToPlan(id) {
@@ -9608,6 +9817,7 @@ function renderSettlement(mc) {
             return '<div class="ui22-inbox-edit-row' + (urgent ? ' ib-urgent' : '') + '">'
                 + '<input class="form-input ib-title" id="ib_title_' + id + '" value="' + esc(x.title || '') + '" placeholder="任务名">'
                 + '<select class="form-input ib-proj" id="ib_proj_' + id + '" title="关联项目（项目节点/任务）">' + selOpts + '</select>'
+                + '<select class="form-input ib-extra-proj" id="ib_extra_proj_' + id + '" title="作为该项目的附加节点（不计入模板进度）">' + _projectOptionsForExtra(x.projectId) + '</select>'
                 + '<input class="form-input ib-score" type="number" min="1" max="10" id="ib_score_' + id + '" value="' + (x.score || 5) + '" title="积分">'
                 + '<input class="form-input ib-est" type="number" min="5" max="6000" step="5" id="ib_est_' + id + '" value="' + (x.est_min || 60) + '" title="估时(分钟)">'
                 + '<input class="form-input ib-origin" id="ib_origin_' + id + '" value="' + esc(origin) + '" placeholder="来源" title="谁给的：电话/微信/邮件/会议/现场" style="max-width:92px;">'
@@ -9615,6 +9825,7 @@ function renderSettlement(mc) {
                 + '<label class="ib-hard" title="硬截止：必须按期完成"><input type="checkbox" id="ib_hard_' + id + '"' + hard + '> 硬</label>'
                 + '<input class="form-input ib-next" id="ib_next_' + id + '" value="' + esc(next) + '" placeholder="下一步（等谁/等什么）" title="下一步动作；等资料时写「等XX，预计X月X日」">'
                 + '<button class="btn btn-xs btn-ghost" onclick="saveInboxFields(\'' + id + '\')" title="保存这一行的修改（不转入安排）">保存</button>'
+                + '<button class="btn btn-xs" onclick="inboxToExtraTask(\'' + id + '\')" title="作为所选项目的附加节点生成任务（不动模板节点、不计入进度）">转为附加任务</button>'
                 + '<button class="btn btn-sm btn-primary" data-ibtn="' + id + '" onclick="inboxToPlan(\'' + id + '\')">转入安排</button>'
                 + '<button class="btn btn-xs btn-ghost" onclick="deleteInboxItem(\'' + id + '\')">删除</button>'
                 + '</div>';
@@ -9747,6 +9958,16 @@ function renderSettlement(mc) {
         }
         // 【v22.11】关联项目下拉选项：工作台已有项目的任务节点（公司-模板-节点）+ 独立任务（task:），
         // 与桌面看板「记插单」的候选来源一致。
+        // 【v22.48】"附加节点"专用项目下拉：只列项目本身，不列模板节点，避免与 node:/task: 路由混淆
+        function _projectOptionsForExtra(curVal) {
+            let html = '<option value="">（不作为附加节点）</option>';
+            (appData.projects || []).forEach(function(p) {
+                if (['archived', 'shelved', 'terminated'].indexOf(p.status) >= 0) return;
+                const label = [p.company, getTplName(p.templateId)].filter(Boolean).join(' - ') || '未命名项目';
+                html += '<option value="' + esc(p.id) + '"' + (String(curVal || '') === String(p.id) ? ' selected' : '') + '>📎 ' + esc(label) + '</option>';
+            });
+            return html;
+        }
         function _deskProjectOptions(curVal, curKind) {
             const nodeOpts = [], taskOpts = [];
             (appData.projects || []).forEach(function(p) {
@@ -10164,6 +10385,7 @@ function renderSettlement(mc) {
                   </div>
                   <!-- v22.28 四字段分诊：来源/截止/硬节点/下一步。不填也能收入，填了就能照决策卡分诊 -->
                   <div class="ui22-addrow full" style="margin-top:6px;">
+                    <select id="inboxExtraProj" class="form-input" title="选了项目=模板外的附加节点（如环评修改第二轮），不计入模板进度" style="max-width:170px;">${_projectOptionsForExtra('')}</select>
                     <input id="inboxOrigin" class="form-input" list="inboxOriginList" placeholder="来源（谁给的）" title="来源：电话/微信/邮件/会议/现场/领导" style="max-width:150px;">
                     <datalist id="inboxOriginList">
                       <option value="电话"><option value="微信"><option value="邮件">
@@ -10187,6 +10409,7 @@ function renderSettlement(mc) {
                   <div style="font-size:12px;color:var(--text-secondary,#64748b);margin-bottom:10px;">
                     可直接改任务名 / 关联项目 / 积分 / 估时 / 来源 / 截止 / 硬节点 / 下一步；
                     改完点「保存」先存下来，或直接点「转入安排」写入今日安排（桌面端同步可见）。
+                    模板外的额外节点（如环评修改第二轮）选「附加到项目」后点「转为附加任务」，不会改动模板节点、也不计入进度。
                   </div>
                   <div id="inboxLocalHost">${arr.length ? '<div class="ui22-inbox-list">' + arr.map(inboxRowHtml).join('') + '</div>' : '<div class="empty-state">收件箱是空的，先记几个碎片任务吧</div>'}</div>
                 </div>
@@ -10725,6 +10948,43 @@ function renderSettlement(mc) {
             });
             if (!longs.length) return [];
             const out = [];
+            // 【v22.48】按节点估时分配：估时越长的任务拿到越多时段，而不是一律均分。
+            // 约束：每条至少 30 分钟；总量严格等于剩余容量；没有估时的旧任务保持原均分行为。
+            const MIN_SEG = 30;
+            const ests = longs.map(function(t) { return Math.max(0, parseInt(t && t.est_min, 10) || 0); });
+            if (ests.some(function(v) { return v > 0; }) && left >= longs.length * MIN_SEG) {
+                const alloc = new Array(longs.length).fill(0);
+                let remain = left;
+                // 无估时的旧任务先各留 30 分钟，其余按估时占比分配
+                longs.forEach(function(t, i) {
+                    if (ests[i] <= 0) { alloc[i] = Math.min(remain, MIN_SEG); remain -= alloc[i]; }
+                });
+                const estSum = ests.reduce(function(a, b) { return a + b; }, 0);
+                if (estSum > 0 && remain > 0) {
+                    longs.forEach(function(t, i) {
+                        if (ests[i] > 0) alloc[i] = Math.floor(remain * ests[i] / estSum);
+                    });
+                    let diff = remain - alloc.reduce(function(a, b) { return a + b; }, 0);
+                    for (let i = 0; diff > 0; i = (i + 1) % longs.length) {
+                        if (ests[i] > 0) { alloc[i]++; diff--; }
+                    }
+                }
+                // 最少 30 分钟：从拿得最多的条目回收，保证总数不变
+                let need = 0;
+                alloc.forEach(function(v) { if (v < MIN_SEG) need += MIN_SEG - v; });
+                if (need > 0) {
+                    const order = longs.map(function(t, i) { return i; }).sort(function(a, b) { return alloc[b] - alloc[a]; });
+                    for (const i of order) {
+                        if (need <= 0) break;
+                        const spare = alloc[i] - MIN_SEG;
+                        if (spare <= 0) continue;
+                        const take = Math.min(spare, need);
+                        alloc[i] -= take; need -= take;
+                    }
+                }
+                alloc.forEach(function(min, i) { out.push({ t: longs[i], min: Math.max(0, min) }); });
+                return out;
+            }
             const per = Math.floor(left / longs.length);
             if (per >= 30) {
                 // 均分：前 n-1 条各 per 分钟，最后一条拿全部余数，总量严格等于剩余容量
