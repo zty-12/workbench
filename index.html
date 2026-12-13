@@ -73,7 +73,13 @@
          同时指向同一个任务，而 _slotsDoneTasks 没有排除「已在时段安排里出现过的任务」。
          修法：_slotsDoneTasks 复用 _slotsPlainTasks 的 inPlan 去重机制，
          先按 task_id 匹配，再按「标题 + 日期」兜底匹配（桌面 task_id 为 null 的场景）。 -->
-    <meta name="app-version" content="22.58">
+    <!-- 【v22.59 任务日期与排程同步】任务分配页改日期时，同步云端 task_plans 的 plan_date。
+         背景（用户实测）：桌面改了日期 → 网页端任务分配页没变（桌面 v22.53 修），
+         用户在网页端又改了一次 → 日历里同一个任务出现在两个位置（"显示了两个任务"）。
+         根因：editTaskDates 只改 tasks 行，从不动 task_plans 排程片段。
+         修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
+               只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
+    <meta name="app-version" content="22.59">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -6378,6 +6384,54 @@ function deleteTask(tid) {
         }
 
         // 【v21.12】编辑已分配任务的开始/结束日期（日历条与各视图随之更新）
+        // 【v22.59】把任务的新日期同步到云端 task_plans 排程片段。
+        //   背景（用户实测）：任务分配页改了日期，日历仍把任务画在旧日期，
+        //   同一任务出现在两个位置 → 看起来"显示了两个任务"。
+        //   规则：
+        //     · 只按 task_id 关联（task_plans.task_id → tasks.id）；
+        //     · 只改 plan_date，绝不碰 status / recorded_min（完成态是既成事实）；
+        //     · 该任务本来就没有排程片段 → 不做任何事（纯 tasks 行任务不受影响）；
+        //     · 云端失败 → 明确提示，不静默吞掉。
+        function syncPlanDateForTask(tid, newDate) {
+            if (!tid || !newDate) return Promise.resolve(0);
+            if (!supabaseClient || !getSupabaseConfig()) return Promise.resolve(0);
+            return supabaseClient.from('task_plans').select('id,plan_date,task_id')
+              .eq('task_id', String(tid)).limit(200)
+              .then(function(res) {
+                if (res.error) {
+                    console.error('[v22.59] 读 task_plans 失败:', res.error);
+                    showToast('⚠️ 排程同步失败：' + (res.error.message || ''));
+                    return 0;
+                }
+                const rows = res.data || [];
+                if (!rows.length) return 0;      // 该任务没有排程片段 → 无需同步
+                // 只改日期，不动其它字段（单点 PATCH，避免费整表覆盖）
+                const ids = rows.map(function(r) { return String(r.id); });
+                return supabaseClient.from('task_plans')
+                  .update({ plan_date: newDate })
+                  .in('id', ids)
+                  .then(function(up) {
+                    if (up.error) {
+                      console.error('[v22.59] 更新 task_plans 日期失败:', up.error);
+                      showToast('⚠️ 排程同步失败：' + (up.error.message || ''));
+                      return 0;
+                    }
+                    console.log('[v22.59] 已同步 ' + ids.length + ' 条排程片段到 ' + newDate);
+                    return ids.length;
+                  })
+                  .catch(function(e) {
+                    console.error('[v22.59] 排程日期同步异常:', e);
+                    showToast('⚠️ 排程同步异常，请重试');
+                    return 0;
+                  });
+              })
+              .catch(function(e) {
+                console.error('[v22.59] 排程日期同步失败:', e);
+                showToast('⚠️ 排程同步失败，请重试');
+                return 0;
+              });
+        }
+
         function editTaskDates(tid) {
             const t = appData.tasks.find(tt => tt.id === tid);
             if (!t) return;
@@ -6412,6 +6466,9 @@ function deleteTask(tid) {
                 overlay.remove();
                 renderPage(currentPage);
                 showToast('✅ 起止时间已更新并同步');
+                // 【v22.59】同步云端 task_plans 排程的日期（否则日历仍画在旧日期，
+                //   同一任务在两个位置出现，用户看起来就是"显示了两个任务"）。
+                syncPlanDateForTask(t.id, s);
             });
             overlay.querySelector('#teCancelBtn').addEventListener('click', function() { overlay.remove(); });
         }
