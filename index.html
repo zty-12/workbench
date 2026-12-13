@@ -66,7 +66,7 @@
          · 上传过滤放行 project_id 为空的任务（原先被整批丢弃 → 任务从未进云端）；
          · 拉取前快照补全整行、拉取后把"本机新建且尚未上云"的任务插回（防凭空消失）；
          · 「桌面看板新增的任务」栏改按 source='new' 取，并加「已立项」徽标。 -->
-    <meta name="app-version" content="22.56">
+    <meta name="app-version" content="22.57">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -2443,6 +2443,101 @@ async function mergeCloudStateBeforeUpload() {
 
         function progressClass(pct) { return pct === 100 ? 'high' : pct > 0 ? 'mid' : 'low'; }
 
+        // 【v22.57】把 'YYYY-MM-DD' 解析成本地午夜的 Date。
+        //   铁律：绝不能用 new Date('2026-12-13')（按 UTC 解析，本地会退到前一天），
+        //   也不能用 toISOString 取日期（本地 00:00 → UTC 前一天）。
+        function parseYmd(s) {
+            const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || ''));
+            return m ? new Date(+m[1], +m[2] - 1, +m[3]) : null;
+        }
+
+        // 【v22.57】孤儿排程自动补建任务实体。
+        //   背景：桌面「记插单」在 v22.51 之前只写 task_plans、不建 tasks 行；
+        //        用户实测这类任务【只在日历视图看得见】（日历读 task_plans），
+        //        而任务分配页 / 首页今日待办 / 周报完成栏读 tasks → 全部看不到。
+        //   本函数让网页端在每次拉取后自动把云端孤儿排程补建成正式任务。
+        //   规则（缺一不可）：
+        //     ① 只补 source 不以 'node:' 开头的行。source='node:公司 - 类型 - 节点'
+        //        的排程段对应的是项目节点任务，由 reconcileTasksFromCloud 负责，
+        //        擅自补建会产生重复任务。
+        //     ② 幂等：补建前先按「标题 + 排程日」在本地任务里找同一条，找到就复用，
+        //        避免每次刷新都新建一条。
+        //     ③ 补建的任务 id 走网页自己的 getNextId()（id_<n>），
+        //        与桌面端的 id_d<n> 体系天然隔离（getNextId 会跳过 id_d*）。
+        //     ④ 回填云端 task_plans.task_id，让桌面端下次 pull 拿到关联，两端口径一致。
+        async function backfillOrphanPlanTasks() {
+            if (!supabaseClient || !getSupabaseConfig()) return 0;
+            let rows = [];
+            try {
+                const res = await supabaseClient.from('task_plans')
+                    .select('id,task_id,title,plan_date,status,source,updated_at,est_min')
+                    .limit(1000);
+                if (res && res.error) {
+                    console.warn('[v22.57] 孤儿补建：拉取 task_plans 失败', res.error);
+                    return 0;
+                }
+                rows = (res && res.data) || [];
+            } catch (e) {
+                console.warn('[v22.57] 孤儿补建：拉取 task_plans 异常', e);
+                return 0;
+            }
+            if (!rows.length) return 0;
+
+            const orphans = rows.filter(r => r && !r.task_id
+                && !String(r.source || '').startsWith('node:')
+                && String(r.title || '').trim());
+            if (!orphans.length) return 0;
+
+            if (!appData.tasks) appData.tasks = [];
+            const links = [];
+            for (const r of orphans) {
+                // ② 幂等：本地已有同标题 + 同排程日的任务 → 直接复用，不再新建
+                let t = appData.tasks.find(x => x && x.title === r.title
+                    && String(x.planDate || '') === String(r.plan_date || ''));
+                if (!t) {
+                    const d = parseYmd(r.plan_date);
+                    const done = r.status === 'done';
+                    t = {
+                        id: getNextId(), projectId: null, nodeIndex: -1,
+                        title: r.title,
+                        dueDate: r.plan_date || null,
+                        completed: done,
+                        weekLabel: d ? getWeekLabel(d) : '',
+                        monthLabel: d ? getMonthLabel(d) : '',
+                        planDate: r.plan_date || null,
+                        startDate: r.plan_date || null,
+                        endDate: r.plan_date || null,
+                        // 完成日只信云端真实时间戳，绝不用「今天」臆造（铁律）
+                        completedDate: done ? (r.updated_at ? fmtLocal(new Date(r.updated_at)) : null) : null,
+                        est_min: r.est_min || 0
+                    };
+                    appData.tasks.push(t);
+                    markNewTask(t);
+                    markModified(t);
+                    console.log('[v22.57] 孤儿排程补建任务:', t.title, '→', t.id);
+                }
+                links.push({ planId: r.id, taskId: t.id });
+            }
+
+            if (links.length) {
+                try { saveData(); } catch (e) { console.warn('[v22.57] 孤儿补建：保存失败', e); }
+            }
+
+            // ④ 回填云端 task_plans.task_id（逐条单点更新，失败不影响本地已补建的结果）
+            let ok = 0;
+            for (const c of links) {
+                try {
+                    const r2 = await supabaseClient.from('task_plans')
+                        .update({ task_id: c.taskId }).eq('id', c.planId);
+                    if (r2 && r2.error) {
+                        console.warn('[v22.57] 回填 task_id 失败', c.planId, r2.error);
+                    } else { ok++; }
+                } catch (e) { console.warn('[v22.57] 回填 task_id 异常', c.planId, e); }
+            }
+            console.log('[v22.57] 孤儿排程补建完成：处理 %d 条，回填云端 %d 条', links.length, ok);
+            return links.length;
+        }
+
         function getWeekLabel(d) { const date = new Date(d); const day = date.getDay(); const mon = new Date(date);
             mon.setDate(date.getDate() - (day === 0 ? 6 : day - 1)); const sun = new Date(mon);
             // 【v21.26 / P2】标签带年份：旧格式 `W:9/7-9/13` 不含年份，跨年时两周标签完全相同
@@ -4750,6 +4845,12 @@ async function syncToSupabase(createSnapshotFlag = false) {
                 try {
                     console.log('🔵 尝试从 Supabase 加载...');
                     await loadFromSupabase();
+                    // 【v22.57】拉取后自动补建「孤儿排程」→ 正式任务实体。
+                    //   必须在 loadFromSupabase 之后：此时 appData.tasks 已是云端全量，
+                    //   幂等检查（同标题 + 同排程日）才能命中云端已有的任务。
+                    //   失败不阻断主流程（只是这批任务暂时仍只在日历可见）。
+                    try { await backfillOrphanPlanTasks(); }
+                    catch (e) { console.warn('[v22.57] 孤儿补建失败（不影响主流程）', e); }
                     if (appData.projects.length > 0 || appData.templates.length > 0) {
                         console.log('✅ 从 Supabase 加载成功，项目数:', appData.projects.length);
                         disarmSyncWatchdog(); setSync('SYNCED', 'success');
