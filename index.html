@@ -51,7 +51,11 @@
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.52">
+    <!-- 【v22.53 周报口径】修「本周完成」多算/漏算：
+         · 拉取时不再用 fmtLocal() 把缺失的完成日期臆造成"今天"；
+         · 完成日缺失时兜底优先取截止/结束日（dueDate/endDate），不再取开始日；
+         · 排程 done 行无日期不再默认计入本周；节点无完成日用任务/项目完成日兜底。 -->
+    <meta name="app-version" content="22.53">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -3374,10 +3378,15 @@ async function loadFromSupabase() {
                     local.completed = !!ct.completed;
                     _dbgChanged++;
                     if (ct.completed) {
-                        const cd = ct.completed_date || local.completedDate || fmtLocal();
+                        // 【v22.53 关键修复】绝不用 fmtLocal() 臆造完成日期。
+                        //   云端 completed_date 为空时，旧实现把"今天"当成完成日：
+                        //   12-02 就完成的任务，每次拉取都被改成"今天完成"，
+                        //   于是滚进当周周报（「本周完成」多算）。
+                        //   现在只信云端真实值或本地已有值；都没有就留空，由周报口径兜底。
+                        const cd = ct.completed_date || local.completedDate || null;
                         local.completedDate = cd;
                         // 已完成任务截断结束日到完成日，避免日历仍显示原长条
-                        if (!local.endDate || local.endDate > cd) local.endDate = cd;
+                        if (cd && (!local.endDate || local.endDate > cd)) local.endDate = cd;
                     } else {
                         local.completedDate = null;
                         // 取消完成时恢复原始结束日（若有）
@@ -11989,25 +11998,35 @@ function fivePartWeeklyData() {
         doneTasks.push({ title: t });
     };
     all.filter(function(t) { return t.completed; }).forEach(function(t) {
-        // 【v22.25】无 completedDate 时的判定收紧：
-        //   原实现「无日期就当本周完成」→ 10 条几个月前的历史完成全被塞进本周完成。
-        //   现在改为：无 completedDate 时，只有取它自己的计划/截止日期落在本周区间内才计入；
-        //   连日期都没有的，一律不计（宁可少写，也不能把历史混进周报）。
-        if (t.completedDate) {
-            const cd = String(t.completedDate).slice(0, 10);
-            if (cd < ws || cd > we) return;      // 不在本周 → 不计
-        } else {
-            const alt = String(t.completedDate || t.planDate || t.plan_date ||
-                               t.dueDate || t.due_date || t.endDate || '').slice(0, 10);
-            if (!alt || alt < ws || alt > we) return;   // 无日期 或 不在本周 → 不计
-        }
+        // 【v22.53 关键修复】完成日口径（两处修正）：
+        //   ① 有 completedDate → 必须落在本周（v22.25 的收紧，保留）。
+        //   ② 没有 completedDate → 兜底优先取「截止/结束日」(dueDate/endDate)，
+        //      再退回「计划开始日」(planDate)。旧实现优先取 planDate，而 planDate
+        //      通常是项目开始日（可能几个月前），导致"本周刚做完、但开始日很早"的
+        //      任务被判成"不是本周完成"而漏统计
+        //      （实测：可扬-环评-报告编制 11-02 开始 / 12-09 截止，本周完成却没进周报）。
+        const cd = String(t.completedDate || '').slice(0, 10);
+        const eff = cd || String(t.dueDate || t.due_date || t.endDate ||
+                                t.planDate || t.plan_date || '').slice(0, 10);
+        if (!eff || eff < ws || eff > we) return;   // 无日期 或 不在本周 → 不计
         pushDone(t.title, t.id ? ('id:' + t.id) : ('t:' + t.title));
     });
     const weekPlans = (window._allPlansForWeek || []);
     weekPlans.filter(function(p) { return String(p.status || '') === 'done'; })
       .forEach(function(p) {
           const d = String(p.plan_date || '').slice(0, 10);
-          if (d && (d < ws || d > we)) return;
+          // 【v22.53】无 plan_date 的 done 行不再默认算"本周完成"：
+          //   旧实现 d 为空时直接计入 → 任何一条历史 done 行都会滚进本周周报。
+          //   现在用关联任务的完成日（其次截止日）兜底；都没有 → 不计。
+          if (!d) {
+              const _t = p.task_id ? all.filter(function(t) {
+                  return String(t.id) === String(p.task_id); })[0] : null;
+              const _cd = _t ? (String(_t.completedDate || '').slice(0, 10) ||
+                                String(_t.dueDate || _t.endDate || '').slice(0, 10)) : '';
+              if (!_cd || _cd < ws || _cd > we) return;
+          } else if (d < ws || d > we) {
+              return;
+          }
           pushDone(p.title, p.task_id ? ('id:' + p.task_id) : ('p:' + (p.title || '')));
       });
     // 未完成：排除已计入完成项的，避免同一任务同时出现在两栏
@@ -12044,9 +12063,20 @@ function fivePartWeeklyData() {
     const doneNodes = [];
     (appData.projects || []).forEach(function(p) {
         (p.nodes || []).forEach(function(n, idx) {
-            if (n.status !== 'done' || !n.completedDate) return;
-            const cd = String(n.completedDate).slice(0, 10);
-            if (cd < ws || cd > we) return;
+            if (n.status !== 'done') return;
+            // 【v22.53 兜底】节点没有 completedDate 时（桌面端 v22.49 及以前勾完成不写日期），
+            //   依次用「关联任务的完成日」→「项目完成日」兜底；都没有则不计。
+            //   桌面端 v22.50 起会写节点完成日，新勾的节点不再依赖这条兜底。
+            let cd = String(n.completedDate || '').slice(0, 10);
+            if (!cd) {
+                const _t = all.filter(function(t) {
+                    return String(t.projectId) === String(p.id) && Number(t.nodeIndex) === Number(idx);
+                })[0];
+                cd = _t ? (String(_t.completedDate || '').slice(0, 10) ||
+                           String(_t.dueDate || _t.endDate || '').slice(0, 10)) : '';
+                if (!cd) cd = String(p.doneDate || '').slice(0, 10);
+            }
+            if (!cd || cd < ws || cd > we) return;
             // 若该节点已有关联 task 且任务已完成（已在 doneTasks 里），跳过避免重复
             const dup = all.some(function(t) {
                 return t.projectId === p.id && t.nodeIndex === idx && t.completed;
