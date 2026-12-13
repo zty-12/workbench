@@ -57,7 +57,11 @@
          · 排程 done 行无日期不再默认计入本周；节点无完成日用任务/项目完成日兜底。 -->
     <!-- 【v22.54 转入即立项】网页端「转入安排」同时写 tasks 行，
          转入的任务不再只出现在日历里；转入超时放宽到 30 秒避免误报失败。 -->
-    <meta name="app-version" content="22.54">
+        <!-- 【v22.55 完成日口径收口】修「上传路径仍用今天臆造完成日期」残留漏洞：
+         · syncToSupabase 的完成态单调合并改拉 completed_date 列；
+         · 完成日优先级改为 云端真实值 > 本地已有值 > 今天；
+         · 云端旧 schema 无该列时自动退回旧查询，不阻断上传。 -->
+    <meta name="app-version" content="22.55">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -3990,7 +3994,16 @@ async function syncToSupabase(createSnapshotFlag = false) {
         // 此处独立再读一次云端完成态并做 OR，保证"云端已是完成"时网页上传绝不回退为未完成。
         try {
             // 【v21.28】改用 fetchAllRows 分页拉取（列裁剪），杜绝 1000 行静默截断
-            const _cloudDoneRows = await fetchAllRows('tasks', 1000, 'id,completed,end_date');
+            // 【v22.55】补 completed_date 列：只拉 completed/end_date 时拿不到云端真实完成日，
+            //   下面的兜底只能用"今天"（把 12-02 完成的旧任务滚进本周周报 —— 用户实测复现过）。
+            //   云端若是旧 schema（无该列）→ 报错后自动退回不带该列的查询，不影响上传主流程。
+            let _cloudDoneRows;
+            try {
+                _cloudDoneRows = await fetchAllRows('tasks', 1000, 'id,completed,completed_date,end_date');
+            } catch (e2a) {
+                console.warn('⚠️ 云端 tasks 无 completed_date 列，完成日合并退回旧逻辑:', e2a && (e2a.message || e2a));
+                _cloudDoneRows = await fetchAllRows('tasks', 1000, 'id,completed,end_date');
+            }
             if (_cloudDoneRows && _cloudDoneRows.length) {
                 const _cloudDone = new Map();
                 _cloudDoneRows.forEach(t => { if (t && t.id) _cloudDone.set(t.id, t); });
@@ -4003,7 +4016,11 @@ async function syncToSupabase(createSnapshotFlag = false) {
                     if (cloudDone !== !!t.completed) {
                         t.completed = cloudDone;
                         if (cloudDone) {
-                            t.completedDate = t.completedDate || fmtLocal();
+                            // 【v22.55】完成日优先级：云端真实 completed_date > 本地已有值 > "今天"。
+                            //   绝不能无条件回退"今天"——那会把历史上早已完成的任务滚进本周周报，
+                            //   并把这个错误日期 upload 回云端，形成永久性数据污染。
+                            const _cd = ct.completed_date ? String(ct.completed_date).slice(0, 10) : '';
+                            t.completedDate = _cd || t.completedDate || fmtLocal();
                         } else {
                             t.completedDate = null;
                             t.endDate = ct.end_date || t.dueDate || t.planDate || null;
