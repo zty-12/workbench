@@ -51,7 +51,7 @@
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.51">
+    <meta name="app-version" content="22.52">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -598,6 +598,11 @@ tr.settlement-default { border-left:4px solid #adb5bd; }
 .slot-task.st-plain { background:rgba(148,163,184,0.14); border-color:rgba(148,163,184,0.30); }
 .slot-task.st-plain .st-dot { background:#94a3b8; }
 .slot-task.st-plain .st-title { color:#475569; }
+/* 【v22.52】日历上的「已完成任务」标记：灰色、删除线，仅作展示不占排程容量 */
+.slot-task.st-task-done { background:rgba(148,163,184,0.10); border-color:rgba(148,163,184,0.26); }
+.slot-task.st-task-done .st-dot { background:#10b981; }
+.slot-task.st-task-done .st-title { color:#64748b; text-decoration:line-through; text-decoration-color:rgba(100,116,139,0.55); }
+.slot-task.st-task-done .st-meta { color:#94a3b8; }
 .slot-dayname { font-size:11px; font-weight:600; color:var(--text-tertiary,#94a3b8); display:block; margin-top:1px; }
 .slot-empty-hint { padding:10px 14px; border-radius:10px; background:rgba(21,101,192,0.05); border:1px dashed rgba(21,101,192,0.22);
   color:var(--text-secondary,#64748b); font-size:12.5px; line-height:1.6; }
@@ -1737,10 +1742,18 @@ function capturePendingMods() {
     });
     (appData.tasks || []).forEach(t => {
         if (!t || !t.id || !hasPendingMod(t)) return;
+        // 【v22.52】日期字段一并纳入：任务分配页 editTaskDates 改起止日期后，
+        // 拉取重建 appData.tasks 时若只保留完成态三字段，startDate/planDate/dueDate
+        // 会被云端旧值覆盖 → 现象「改完日期过一会儿又变回去」。
         m.tasks[t.id] = {
             completed: !!t.completed,
             completedDate: t.completedDate || null,
-            endDate: t.endDate || null
+            endDate: t.endDate || null,
+            startDate: t.startDate || null,
+            planDate: t.planDate || null,
+            dueDate: t.dueDate || null,
+            weekLabel: t.weekLabel || '',
+            monthLabel: t.monthLabel || ''
         };
     });
     return m;
@@ -1779,6 +1792,12 @@ function restorePendingMods(m) {
         t.completed = e.completed;
         t.completedDate = e.completedDate;
         t.endDate = e.endDate;
+        // 【v22.52】回填本机改过的日期字段（仅当快照里有值，避免把旧逻辑的 undefined 写进去）
+        if (e.startDate !== undefined) t.startDate = e.startDate;
+        if (e.planDate !== undefined) t.planDate = e.planDate;
+        if (e.dueDate !== undefined) t.dueDate = e.dueDate;
+        if (e.weekLabel !== undefined) t.weekLabel = e.weekLabel;
+        if (e.monthLabel !== undefined) t.monthLabel = e.monthLabel;
         t._modAt = Date.now();
     });
     if (pids.length || tids.length) {
@@ -6160,10 +6179,20 @@ function deleteTask(tid) {
                 t.endDate = e;
                 t.planDate = s;
                 t.dueDate = e;
+                // 【v22.52 关键修复】打本地改动标记：否则 30 秒后拉取会用云端旧日期
+                // 整体重建 appData.tasks，把刚改的日期顶回去（capture/restore 只认标记行）。
+                // _doneAt 供 capturePendingDoneEdits 兼容；_modAt 供 capturePendingMods。
+                markModified(t);
+                markTaskDoneEdited(t);
                 // 关联节点同步计划日期
                 if (t.projectId && t.nodeIndex !== undefined && t.nodeIndex >= 0) {
                     const p = appData.projects.find(pr => pr.id === t.projectId);
-                    if (p && p.nodes[t.nodeIndex]) p.nodes[t.nodeIndex].planDate = s;
+                    if (p && p.nodes[t.nodeIndex]) {
+                        p.nodes[t.nodeIndex].planDate = s;
+                        // 【v22.52】节点日期也打标记，防止项目节点被云端旧值回滚
+                        markProjectNodesEdited(p);
+                        markModified(p);
+                    }
                 }
                 saveData();
                 overlay.remove();
@@ -10068,6 +10097,25 @@ function renderSettlement(mc) {
                 if (cb) cb();
             });
         }
+        // 【v22.52】当天已完成的普通任务（任务分配页里 completed=true 且日期区间覆盖当天）。
+        // 这些任务不在 task_plans 排程里，也不参与自动填充容量；仅在日历格上给一个
+        // 「已完成」灰色标记，解决「任务分配页看得到、日历周视图看不到」的显示不一致。
+        function _slotsDoneTasks(ds) {
+            try {
+                const all = (typeof appData !== 'undefined' && appData.tasks) || [];
+                const out = [];
+                all.forEach(function(t) {
+                    if (!t || !t.completed) return;
+                    const sd = String(t.startDate || t.planDate || t.dueDate || '').slice(0, 10);
+                    if (!sd) return;
+                    // 结束日：优先 endDate，其次 dueDate，缺失则只算开始日当天
+                    const ed = String(t.endDate || t.dueDate || sd).slice(0, 10);
+                    if (ds < sd || ds > ed) return;
+                    out.push(t);
+                });
+                return out;
+            } catch (e) { return []; }
+        }
         // 【v22.18】当天生效的长期任务（任务分配里带 startDate 的未完成任务）
         // ★ 不再受 endDate 限制：endDate 只是原计划完成日，长期任务应从 startDate 起
         //   每个工作日持续自动排入，直到任务真正完成（completed=true）。
@@ -10278,6 +10326,19 @@ function renderSettlement(mc) {
                                 + '<span class="st-title">' + esc(a.t.title || '（无标题）') + '</span>'
                                 + '<span class="st-meta">自动 ' + a.min + '分' + prTxt + '</span></div>';
                         });
+                    }
+                    // 【v22.52】已完成任务标记：每个日期只在上午格显示一次，避免上下午重复。
+                    // 不参与 anyPlan / total 计算，不改变排程容量与自动填充。
+                    if (slot === 'am') {
+                        const doneTasks = _slotsDoneTasks(ds);
+                        if (doneTasks.length) {
+                            doneTasks.forEach(function(dt) {
+                                html += '<div class="slot-task st-task-done" title="' + esc(dt.title || '') + '（已完成任务，仅标记不占时段）">'
+                                    + '<span class="st-dot"></span>'
+                                    + '<span class="st-title">' + esc(dt.title || '（无标题）') + '</span>'
+                                    + '<span class="st-meta">已完成</span></div>';
+                            });
+                        }
                     }
                     html += '</div>';
                 });
