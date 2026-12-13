@@ -66,7 +66,14 @@
          · 上传过滤放行 project_id 为空的任务（原先被整批丢弃 → 任务从未进云端）；
          · 拉取前快照补全整行、拉取后把"本机新建且尚未上云"的任务插回（防凭空消失）；
          · 「桌面看板新增的任务」栏改按 source='new' 取，并加「已立项」徽标。 -->
-    <meta name="app-version" content="22.57">
+    <!-- 【v22.58 修复日历重复】同一个任务在同一个日期格里被画了两次（用户截图确认）：
+         上方一条带「已完成」标签（来自 tasks 表的 _slotsDoneTasks），
+         下方一条带「15分·5」（来自 task_plans 的时段条目）。
+         根因：v22.57 把孤儿排程补建成 tasks 实体后，tasks 行与 task_plans 片段
+         同时指向同一个任务，而 _slotsDoneTasks 没有排除「已在时段安排里出现过的任务」。
+         修法：_slotsDoneTasks 复用 _slotsPlainTasks 的 inPlan 去重机制，
+         先按 task_id 匹配，再按「标题 + 日期」兜底匹配（桌面 task_id 为 null 的场景）。 -->
+    <meta name="app-version" content="22.58">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -10370,14 +10377,35 @@ function renderSettlement(mc) {
         function _slotsDoneTasks(ds) {
             try {
                 const all = (typeof appData !== 'undefined' && appData.tasks) || [];
+                // 【v22.58 修复重复】已在「时段安排」里出现过的任务，不再重复画「已完成」标记。
+                //   背景：v22.57 把孤儿排程补建成 tasks 实体后，tasks 行与 task_plans 片段
+                //   同时存在 → 同一任务在同一个日期格里画了两次（上方「已完成」标记 +
+                //   下方时段条目），用户截图确认。
+                //   ① 按 task_id 匹配（云端已回填 task_id 的标准场景）
+                //   ② 按「标题 + 日期」兜底匹配（桌面本机 task_id 仍为 null 的场景）
+                const inPlan = {};
+                const inPlanTitleDate = {};
+                Object.keys(_wbSlotsPlanMap || {}).forEach(function(d) {
+                    ['am', 'pm'].forEach(function(sl) {
+                        ((_wbSlotsPlanMap[d] || {})[sl] || []).forEach(function(p) {
+                            if (p && p.task_id) inPlan[String(p.task_id)] = 1;
+                            if (p && p.title) {
+                                inPlanTitleDate[String(p.title) + '@' + String(d)] = 1;
+                            }
+                        });
+                    });
+                });
                 const out = [];
                 all.forEach(function(t) {
                     if (!t || !t.completed) return;
+                    if (t.id && inPlan[String(t.id)]) return;   // ① 已排程 → 不重复画
                     const sd = String(t.startDate || t.planDate || t.dueDate || '').slice(0, 10);
                     if (!sd) return;
                     // 结束日：优先 endDate，其次 dueDate，缺失则只算开始日当天
                     const ed = String(t.endDate || t.dueDate || sd).slice(0, 10);
                     if (ds < sd || ds > ed) return;
+                    // ② 兜底：同标题同日期已在排程里 → 同样不重复画
+                    if (inPlanTitleDate[String(t.title || '') + '@' + ds]) return;
                     out.push(t);
                 });
                 return out;
