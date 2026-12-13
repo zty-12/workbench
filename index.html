@@ -51,7 +51,7 @@
     <title>个人工作台 · 专业版</title>
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#1a3a5c">
-    <meta name="app-version" content="22.49">
+    <meta name="app-version" content="22.51">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -180,7 +180,7 @@ body { background:var(--bg); display:flex; height:100vh; overflow:hidden; color:
 .ui22-inbox-edit-row { display:flex; gap:6px; align-items:center; flex-wrap:wrap; padding:8px 10px; border-radius:var(--radius-sm); background:#f8fafc; border:1px solid var(--border); }
 .ui22-inbox-edit-row .form-input { height:32px; padding:4px 8px; font-size:12px; }
 .ui22-inbox-edit-row .ib-title { flex:2; min-width:150px; }
-.ui22-inbox-edit-row .ib-proj { flex:1; min-width:150px; }
+.ui22-inbox-edit-row .ib-proj, .ui22-inbox-edit-row .ib-owner { flex:1; min-width:180px; }
 .ui22-inbox-edit-row .ib-extra-proj { flex:1; min-width:150px; }
 .ui22-inbox-edit-row .ib-score { width:62px; }
 .ui22-inbox-edit-row .ib-est { width:84px; }
@@ -202,7 +202,7 @@ body { background:var(--bg); display:flex; height:100vh; overflow:hidden; color:
 .m-task-node-date { color:#94a3b8; font-size:11px; flex-shrink:0; }
 .ui22-addrow.full { flex-wrap:wrap; }
 .ui22-addrow.full .form-input.a-title { flex:2; min-width:180px; }
-.ui22-addrow.full .form-input.a-proj { flex:1; min-width:160px; }
+.ui22-addrow.full .form-input.a-proj, .ui22-addrow.full .form-input.a-owner { flex:1; min-width:200px; }
 .ui22-addrow.full .form-input.a-score { flex:0 0 70px; }
 .ui22-addrow.full .form-input.a-est { flex:0 0 92px; }
 
@@ -5873,7 +5873,7 @@ function renderHome(mc) {
                 <span class="tag">${esc(p.tag||'')}</span>
                 <div class="progress-bar"><div class="progress-fill ${cls}" style="width:${pct}%;"></div></div>
                 <div style="font-size:11px;color:var(--text-secondary);">完成 ${pct}%</div>
-                ${(p.nodes||[]).map((n,i)=>`<div class="node-row"><span>${esc(n.name)}</span><input class="node-est" type="number" min="5" max="6000" step="30" value="${nodeEstMin(n)}" title="估时(分钟)" onchange="setNodeEst('${p.id}',${i},this.value)"><button class="node-status-btn status-${n.status||'pending'}" onclick="cycleNode('${p.id}',${i})">${n.status==='done'?'✅':n.status==='progress'?'🔄':'⏳'}</button></div>`).join('')}
+                ${(p.nodes||[]).map((n,i)=>`<div class="node-row"><span>${esc(n.name)}</span><button class="node-status-btn status-${n.status||'pending'}" onclick="cycleNode('${p.id}',${i})">${n.status==='done'?'✅':n.status==='progress'?'🔄':'⏳'}</button></div>`).join('')}
                 ${_extraNodeHtml(p)}
                 <div style="margin-top:6px;display:flex;gap:4px;flex-wrap:wrap;">
                   <button class="btn btn-xs btn-success" onclick="completeAllNodes('${p.id}')">✅ 完成</button>
@@ -8649,7 +8649,11 @@ function renderSettlement(mc) {
                     if (!tid) return;
                     patch[tid] = patch[tid] || {};
                     patch[tid][ds] = { min: mn, pct: pc, at: new Date().toISOString() };
-                    lines.push((it.task.title || '') + ' ' + mn + '分/' + pc + '%');
+                    // 【v22.51】带项目名 + 完成进度，与手写"当前进度X%"日志格式一致
+                    const _pid = it.task.projectId;
+                    const _proj = _pid ? (appData.projects || []).find(function(pr) { return String(pr.id) === String(_pid); }) : null;
+                    const _label = _proj ? (_proj.company + ' - ' + (it.task.title || '')) : (it.task.title || '');
+                    lines.push(_label + ' ' + mn + '分，完成进度 ' + pc + '%');
                 });
                 if (!lines.length) { showToast('请至少填写一项完成度'); return; }
                 saveLongProgress(patch);
@@ -8672,7 +8676,7 @@ function renderSettlement(mc) {
             const g = function(id) { const el = document.getElementById(id); return el ? String(el.value || '').trim() : ''; };
             const score = Math.max(1, Math.min(10, parseInt(g('inboxScore'), 10) || 5));
             const est = Math.max(5, Math.min(6000, parseInt(g('inboxEst'), 10) || 60));
-            const proj = g('inboxProj');   // node:节点 / task:任务 / 空
+            const owner = g('inboxOwner'); // 【v22.50】统一归属：extra:<id> / node:.. / task:.. / 空
             // 【v22.28】四字段分诊：来源 / 截止 / 是否硬节点 / 下一步
             //   注意不要复用 source（它是转入路由指针 node:/task:/inbox），
             //   所以来源字段用 origin。
@@ -8680,20 +8684,21 @@ function renderSettlement(mc) {
             const dueDate = g('inboxDue') || '';
             const isHard = document.getElementById('inboxHard')?.checked ? true : false;
             const nextAction = g('inboxNext');
-            // 【v22.48】附加节点：关联项目但不碰模板节点，作为该项目的模板外插单存在
-            const extraProjectId = g('inboxExtraProj');
-            arr.push({ id: 'inbox_' + Date.now(), title: title, score: score, est_min: est,
-                       source: proj || 'inbox', task_id: null, createdAt: fmtLocal(),
+            // 【v22.50】统一归属：一条收件箱项只有一个归属（附加节点 or 关联节点/任务）
+            const _newItem = { id: 'inbox_' + Date.now(), title: title, score: score, est_min: est,
+                       source: 'inbox', task_id: null, createdAt: fmtLocal(),
                        origin: origin, dueDate: dueDate,
                        isHardDeadline: isHard, nextAction: nextAction,
-                       projectId: extraProjectId || null, kind: extraProjectId ? 'extra' : '',
-                       updatedAt: new Date().toISOString() });   // 【v22.47】双端合并用的时间戳
+                       projectId: null, kind: '',
+                       updatedAt: new Date().toISOString() };   // 【v22.47】双端合并用的时间戳
+            _applyInboxOwner(_newItem, owner);
+            arr.push(_newItem);
             saveInbox(arr);
             inp.value = '';
-            const xEl = document.getElementById('inboxExtraProj'); if (xEl) xEl.value = '';
+            const oEl2 = document.getElementById('inboxOwner'); if (oEl2) oEl2.value = '';
             const sEl = document.getElementById('inboxScore'); if (sEl) sEl.value = '5';
             const eEl = document.getElementById('inboxEst'); if (eEl) eEl.value = '60';
-            const pEl = document.getElementById('inboxProj'); if (pEl) pEl.value = '';
+            // 【v22.50】归属下拉已在上方 oEl2 重置
             const oEl = document.getElementById('inboxOrigin'); if (oEl) oEl.value = '';
             const dEl = document.getElementById('inboxDue'); if (dEl) dEl.value = '';
             const hEl = document.getElementById('inboxHard'); if (hEl) hEl.checked = false;
@@ -8716,13 +8721,12 @@ function renderSettlement(mc) {
                 title: g('ib_title_'),
                 score: Math.max(1, Math.min(10, parseInt(g('ib_score_'), 10) || 5)),
                 est_min: Math.max(5, Math.min(6000, parseInt(g('ib_est_'), 10) || 60)),
-                source: g('ib_proj_') || 'inbox',
+                source: 'inbox', // 【v22.50】归属统一由 owner 决定
                 origin: g('ib_origin_') || '',
                 dueDate: g('ib_due_') || '',
                 isHardDeadline: !!(hardEl && hardEl.checked),
                 nextAction: g('ib_next_') || '',
-                projectId: g('ib_extra_proj_') || null,
-                kind: g('ib_extra_proj_') ? 'extra' : ''
+                owner: g('ib_owner_') // 【v22.50】统一归属值
             };
         }
         // 【v22.47】把字段写回收件箱项（本地 + 云端），返回 Promise<boolean>（false = 云端没落库）
@@ -8738,9 +8742,8 @@ function renderSettlement(mc) {
             item.dueDate = f.dueDate;
             item.isHardDeadline = f.isHardDeadline;
             item.nextAction = f.nextAction;
-            // 【v22.48】附加节点归属（空值也要写回，取消关联时才会生效）
-            item.projectId = f.projectId || null;
-            item.kind = f.kind || '';
+            // 【v22.50】统一归属（空值也要写回，取消关联时才会生效）
+            if ('owner' in f) _applyInboxOwner(item, f.owner);
             // 【v22.47】更新时间戳：双端合并时用它判断哪份更新（见 _mergeInboxLists）
             item.updatedAt = new Date().toISOString();
             return Promise.resolve(saveInbox(arr)).then(function(ok) { return ok !== false; });
@@ -8755,10 +8758,8 @@ function renderSettlement(mc) {
             set('ib_origin_', f.origin);
             set('ib_due_', f.dueDate);
             set('ib_next_', f.nextAction);
-            const sel = document.getElementById('ib_proj_' + id);
-            if (sel) sel.value = f.source;
-            const xs = document.getElementById('ib_extra_proj_' + id);
-            if (xs) xs.value = f.projectId || '';
+            const os = document.getElementById('ib_owner_' + id);
+            if (os) os.value = ('owner' in f) ? f.owner : _inboxOwnerOf(f);
             const hb = document.getElementById('ib_hard_' + id);
             if (hb) hb.checked = f.isHardDeadline;
             // 硬节点且到期日 <= 今天 → 行首标红（与 inboxRowHtml 的 urgent 口径一致）
@@ -8800,8 +8801,12 @@ function renderSettlement(mc) {
             const item = loadInbox().find(function(x) { return String(x.id) === String(id); });
             if (!item) { showToast('⚠️ 找不到这条收件箱任务'); return; }
             const f = _collectInboxFields(id);          // 行内可能改了还没点保存，以输入框为准
-            const pid = f.projectId || item.projectId;
-            if (!pid) { showToast('⚠️ 请先在「附加到项目」下拉里选一个项目'); return; }
+            let pid = item.projectId;
+            // 【v22.50】优先从统一归属下拉读 extra:<id>
+            const ownerEl = document.getElementById('ib_owner_' + id);
+            const owner = ownerEl ? String(ownerEl.value || '') : _inboxOwnerOf(item);
+            if (owner.indexOf('extra:') === 0) pid = owner.slice(6);
+            if (!pid) { showToast('⚠️ 请先在归属下拉里选「附加到项目」下的某个项目'); return; }
             const p = (appData.projects || []).find(function(pr) { return String(pr.id) === String(pid); });
             if (!p) { showToast('⚠️ 关联项目不存在（可能已归档/终止）'); return; }
             const title = String(f.title || item.title || '').trim();
@@ -8828,6 +8833,11 @@ function renderSettlement(mc) {
         }
         // 转入插单队列：写 task_plans（与桌面记插单同一张表），供桌面端排程读取
         function inboxToPlan(id) {
+            // 【v22.50】按统一归属自动路由：选了「附加到项目」→ 走附加任务逻辑
+            const ownerEl = document.getElementById('ib_owner_' + id);
+            const it = loadInbox().find(function(x) { return String(x.id) === String(id); });
+            const owner = ownerEl ? String(ownerEl.value || '') : _inboxOwnerOf(it);
+            if (owner.indexOf('extra:') === 0) { inboxToExtraTask(id); return; }
             const btn = document.querySelector('[data-ibtn="' + CSS.escape(String(id)) + '"]');
             if (btn && btn.dataset.busy) return;
             if (btn) { btn.disabled = true; btn.dataset.busy = '1'; btn.textContent = '转入中…'; }
@@ -8841,7 +8851,9 @@ function renderSettlement(mc) {
             const title = g('ib_title_') || item.title;
             const score = Math.max(1, Math.min(10, parseInt(g('ib_score_') || item.score, 10) || 5));
             const est = Math.max(5, Math.min(6000, parseInt(g('ib_est_') || item.est_min, 10) || 60));
-            const proj = g('ib_proj_') || item.source || 'inbox';
+            // 【v22.50】从统一归属下拉读 source（extra 已在入口路由走附加任务，这里只会是 node:/task:/proj:/空）
+            const _owner = g('ib_owner_') || _inboxOwnerOf(item);
+            const proj = _owner.indexOf('extra:') === 0 ? 'inbox' : (_owner || item.source || 'inbox');
             if (!title) { finish(); showToast('⚠️ 任务名不能为空'); return; }
             // 【v22.28】下一步动作 / 硬节点一并带入时段安排：
             //   note 列已存在（桌面详情弹窗也可编辑），reason 供周报「未完成与原因」读取；
@@ -8898,12 +8910,8 @@ function renderSettlement(mc) {
         // 【v22.16】待转入任务行内编辑 HTML（任务名 / 关联项目下拉 / 积分 / 估时 + 转入/删除）
         function inboxRowHtml(x) {
             const id = esc(String(x.id || ''));
-            const projVal = String(x.source || 'inbox');
-            const projKind = projVal.indexOf('node:') === 0 ? 'node'
-                           : (projVal.indexOf('task:') === 0 ? 'task'
-                           : (projVal.indexOf('proj:') === 0 ? 'proj' : ''));
-            const bare = (projVal === 'inbox' || projVal === 'new') ? '' : (projKind ? projVal.slice(projKind.length + 1) : projVal);
-            const selOpts = _deskProjectOptions(bare, projKind);
+            const ownerVal = _inboxOwnerOf(x); // 【v22.50】统一归属（含历史兼容）
+            const selOpts = _ownerOptions(ownerVal);
             // 【v22.28】四字段：来源 / 截止 / 硬节点 / 下一步。老数据没有这些字段，
             //   渲染时给空值兜底，不报错；保存后自动补齐。
             const origin = String(x.origin || '');
@@ -8915,8 +8923,7 @@ function renderSettlement(mc) {
             const urgent = x.isHardDeadline && due && due <= today;
             return '<div class="ui22-inbox-edit-row' + (urgent ? ' ib-urgent' : '') + '">'
                 + '<input class="form-input ib-title" id="ib_title_' + id + '" value="' + esc(x.title || '') + '" placeholder="任务名">'
-                + '<select class="form-input ib-proj" id="ib_proj_' + id + '" title="关联项目（项目节点/任务）">' + selOpts + '</select>'
-                + '<select class="form-input ib-extra-proj" id="ib_extra_proj_' + id + '" title="作为该项目的附加节点（不计入模板进度）">' + _projectOptionsForExtra(x.projectId) + '</select>'
+                + '<select class="form-input ib-owner" id="ib_owner_' + id + '" title="归属：附加到项目 / 关联节点或任务">' + selOpts + '</select>' 
                 + '<input class="form-input ib-score" type="number" min="1" max="10" id="ib_score_' + id + '" value="' + (x.score || 5) + '" title="积分">'
                 + '<input class="form-input ib-est" type="number" min="5" max="6000" step="5" id="ib_est_' + id + '" value="' + (x.est_min || 60) + '" title="估时(分钟)">'
                 + '<input class="form-input ib-origin" id="ib_origin_' + id + '" value="' + esc(origin) + '" placeholder="来源" title="谁给的：电话/微信/邮件/会议/现场" style="max-width:92px;">'
@@ -8924,7 +8931,7 @@ function renderSettlement(mc) {
                 + '<label class="ib-hard" title="硬截止：必须按期完成"><input type="checkbox" id="ib_hard_' + id + '"' + hard + '> 硬</label>'
                 + '<input class="form-input ib-next" id="ib_next_' + id + '" value="' + esc(next) + '" placeholder="下一步（等谁/等什么）" title="下一步动作；等资料时写「等XX，预计X月X日」">'
                 + '<button class="btn btn-xs btn-ghost" onclick="saveInboxFields(\'' + id + '\')" title="保存这一行的修改（不转入安排）">保存</button>'
-                + '<button class="btn btn-xs" onclick="inboxToExtraTask(\'' + id + '\')" title="作为所选项目的附加节点生成任务（不动模板节点、不计入进度）">转为附加任务</button>'
+                + '<button class="btn btn-xs" onclick="inboxToExtraTask(\'' + id + '\')" title="归属选「附加到项目」后生成附加任务（不动模板节点、不计入进度）">转为附加任务</button>'
                 + '<button class="btn btn-sm btn-primary" data-ibtn="' + id + '" onclick="inboxToPlan(\'' + id + '\')">转入安排</button>'
                 + '<button class="btn btn-xs btn-ghost" onclick="deleteInboxItem(\'' + id + '\')">删除</button>'
                 + '</div>';
@@ -9058,6 +9065,70 @@ function renderSettlement(mc) {
         // 【v22.11】关联项目下拉选项：工作台已有项目的任务节点（公司-模板-节点）+ 独立任务（task:），
         // 与桌面看板「记插单」的候选来源一致。
         // 【v22.48】"附加节点"专用项目下拉：只列项目本身，不列模板节点，避免与 node:/task: 路由混淆
+        // 【v22.50】归属下拉：把原「关联项目」+「作为附加节点」两个下拉合并为一个。
+        //   编码：extra:<projectId> = 模板外附加节点（不计入进度，写 projectId+kind:extra）
+        //         node:.. / task:.. / proj:.. = 关联到项目节点/任务/项目级（计入进度，写 source）
+        //         空 = 不关联。两组用 optgroup 区分，语义一目了然。
+        function _ownerOptions(cur) {
+            cur = String(cur || '');
+            let h = '<option value="">（不关联）</option>';
+            // 组1：附加到项目（模板外插单，不计进度）
+            h += '<optgroup label="附加到项目（不计入模板进度）">';
+            (appData.projects || []).forEach(function(p) {
+                if (['archived', 'shelved', 'terminated'].indexOf(p.status) >= 0) return;
+                const label = [p.company, getTplName(p.templateId)].filter(Boolean).join(' - ') || '未命名项目';
+                const val = 'extra:' + p.id;
+                h += '<option value="' + esc(val) + '"' + (cur === val ? ' selected' : '') + '>📎 ' + esc(label) + '</option>';
+            });
+            h += '</optgroup>';
+            // 组2：关联到项目节点/任务（计入模板进度）
+            const nodeOpts = [], taskOpts = [];
+            (appData.projects || []).forEach(function(p) {
+                if (p.status === 'archived' || p.status === 'shelved' || p.status === 'terminated') return;
+                const prefix = [p.company, getTplName(p.templateId)].filter(Boolean).join(' - ') || '未命名项目';
+                (p.nodes || []).forEach(function(n) {
+                    const nm = n && n.name || '';
+                    if (!nm || n.status === 'done') return;
+                    nodeOpts.push('node:' + prefix + ' - ' + nm);
+                });
+            });
+            (appData.tasks || []).forEach(function(t) {
+                if (t && !t.completed && t.title) taskOpts.push('task:' + String(t.title));
+            });
+            const seen = {};
+            const add = function(val) {
+                if (!val || seen[val]) return;
+                seen[val] = 1;
+                h += '<option value="' + esc(val) + '"' + (cur === val ? ' selected' : '') + '>' + esc(val.slice(val.indexOf(':') + 1)) + '</option>';
+            };
+            if (cur && cur.indexOf('extra:') !== 0) add(cur); // 历史值保留
+            h += '<optgroup label="关联节点/任务（计入模板进度）">';
+            nodeOpts.forEach(add); taskOpts.forEach(add);
+            h += '</optgroup>';
+            return h;
+        }
+        // 从收件箱项读取统一归属值（兼容历史数据：老 source + 老 projectId/kind）
+        function _inboxOwnerOf(x) {
+            if (!x) return '';
+            if (x.kind === 'extra' && x.projectId) return 'extra:' + x.projectId;
+            const src = String(x.source || '');
+            if (src === 'inbox' || src === 'new' || !src) return '';
+            return src; // node:.. / task:.. / proj:..
+        }
+        // 把统一归属值写回收件箱项字段
+        function _applyInboxOwner(item, owner) {
+            owner = String(owner || '');
+            if (owner.indexOf('extra:') === 0) {
+                item.projectId = owner.slice(6) || null;
+                item.kind = item.projectId ? 'extra' : '';
+                item.source = 'inbox'; // 附加节点不经 source 路由
+            } else {
+                item.projectId = null;
+                item.kind = '';
+                item.source = owner || 'inbox';
+            }
+            return item;
+        }
         function _projectOptionsForExtra(curVal) {
             let html = '<option value="">（不作为附加节点）</option>';
             (appData.projects || []).forEach(function(p) {
@@ -9471,20 +9542,19 @@ function renderSettlement(mc) {
                 <div class="card">
                   <div class="card-header"><h3>✍️ 记一笔</h3>
                     <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                      <span style="color:var(--text-tertiary);font-size:12px;">碎片任务一次记全：任务名 / 关联项目 / 积分 / 估时，转入时还能再改</span>
+                      <span style="color:var(--text-tertiary);font-size:12px;">碎片任务一次记全：任务名 / 归属（附加项目或关联节点）/ 积分 / 估时，转入时还能再改</span>
                       <button class="btn btn-sm" onclick="openWeeklyTemplateEditor()">📅 本周周报 →</button>
                     </div></div>
                   <div class="ui22-addrow full">
                     <input id="inboxInput" class="form-input a-title" placeholder="记下一个碎片任务…"
                       onkeydown="if(event.key==='Enter')addInboxItem()">
-                    <select id="inboxProj" class="form-input a-proj" title="关联项目（项目节点/任务）">${_deskProjectOptions('', '')}</select>
+                    <select id="inboxOwner" class="form-input a-owner" title="归属：附加到项目（不计进度）/ 关联节点或任务（计入进度）">${_ownerOptions('')}</select>
                     <input id="inboxScore" class="form-input a-score" type="number" min="1" max="10" value="5" title="积分">
                     <input id="inboxEst" class="form-input a-est" type="number" min="5" max="6000" step="5" value="60" title="估时(分钟)">
                     <button class="btn btn-primary" onclick="addInboxItem()">＋ 收入</button>
                   </div>
                   <!-- v22.28 四字段分诊：来源/截止/硬节点/下一步。不填也能收入，填了就能照决策卡分诊 -->
                   <div class="ui22-addrow full" style="margin-top:6px;">
-                    <select id="inboxExtraProj" class="form-input" title="选了项目=模板外的附加节点（如环评修改第二轮），不计入模板进度" style="max-width:170px;">${_projectOptionsForExtra('')}</select>
                     <input id="inboxOrigin" class="form-input" list="inboxOriginList" placeholder="来源（谁给的）" title="来源：电话/微信/邮件/会议/现场/领导" style="max-width:150px;">
                     <datalist id="inboxOriginList">
                       <option value="电话"><option value="微信"><option value="邮件">
@@ -11908,8 +11978,26 @@ function fivePartWeeklyData() {
         const m = txt.match(/为什么停：([^｜]+)/);
         blockers.push((m && m[1] && m[1] !== '—') ? m[1] : txt);
     });
+    // 【v22.51】本周完成的节点（含整项目完成）：点节点完成不写 tasks，原五段式周报漏掉这类工作，
+    //   导致"本周实际全完成的项目"不出现在周报里。以 node.completedDate 落在本周为判据。
+    const doneNodes = [];
+    (appData.projects || []).forEach(function(p) {
+        (p.nodes || []).forEach(function(n, idx) {
+            if (n.status !== 'done' || !n.completedDate) return;
+            const cd = String(n.completedDate).slice(0, 10);
+            if (cd < ws || cd > we) return;
+            // 若该节点已有关联 task 且任务已完成（已在 doneTasks 里），跳过避免重复
+            const dup = all.some(function(t) {
+                return t.projectId === p.id && t.nodeIndex === idx && t.completed;
+            });
+            if (dup) return;
+            const _pct = getProgressPercent(p.nodes);
+            doneNodes.push({ title: p.company + ' - ' + (n.name || ('节点' + (idx + 1))),
+                             project: p.company, pct: _pct });
+        });
+    });
     return { doneTasks: doneTasks, pending: pending, carriedPlans: carriedPlans,
-             blockers: blockers, breakpoints: _bp };
+             blockers: blockers, breakpoints: _bp, doneNodes: doneNodes };
 }
 // 【v22.21】本周计划缓存：原 _allPlansForWeek 只有读取、从未被赋值，
 //   「本周完成/未完成原因/下周三件事」里来自看板的部分因此恒为空。
@@ -11963,8 +12051,15 @@ function generateReportContent(type, fieldName) {
 
     // === 【v22.19】五段式周报字段（编辑器与收件箱周报共用）===
     if (field.includes('本周') && field.includes('完成')) {
-        const d = fivePartWeeklyData().doneTasks;
-        return d.length ? d.map(function(t) { return '• ' + t.title; }).join('\n') : '本周暂无完成任务。';
+        const _d = fivePartWeeklyData();
+        const d = _d.doneTasks || [];
+        const nodes = _d.doneNodes || [];
+        const lines = d.map(function(t) { return '• ' + t.title; });
+        // 【v22.51】补本周完成的节点/整项目，带该项目完成进度
+        nodes.forEach(function(n) {
+            lines.push('• ' + n.title + '（' + n.project + ' 完成进度 ' + n.pct + '%）');
+        });
+        return lines.length ? lines.join('\n') : '本周暂无完成任务。';
     }
     if (field.includes('关键') && field.includes('进展')) {
         const d = fivePartWeeklyData().doneTasks.slice(0, 5);
