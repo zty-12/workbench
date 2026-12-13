@@ -79,7 +79,7 @@
          根因：editTaskDates 只改 tasks 行，从不动 task_plans 排程片段。
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
-    <meta name="app-version" content="22.59">
+    <meta name="app-version" content="22.60">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -5643,14 +5643,21 @@ async function manualSync() {
                     }
                 };
                 (appData.projects || []).forEach(function(p) {
-                    push(p.id || ''); push(p.status || ''); push(p.done_date || '');
+                    // 【v22.60】字段名修正：内存里是驼峰 doneDate / 节点 completedDate，
+                    //   原实现写的是蛇形 p.done_date / n.done_date（永远是 undefined），
+                    //   导致「只改完成日期、不改状态」时指纹不变 → 30 秒自动同步后
+                    //   页面不重绘，停在上一个旧日期。
+                    push(p.id || ''); push(p.status || ''); push(p.doneDate || '');
                     (p.nodes || []).forEach(function(n) {
-                        push(n.name || ''); push(n.status || ''); push(n.done_date || '');
+                        push(n.name || ''); push(n.status || '');
+                        push(n.completedDate || '');
                     });
                 });
                 (appData.tasks || []).forEach(function(t) {
                     push(t.id || ''); push(t.completed ? '1' : '0');
                     push(t.completedDate || ''); push(t.title || ''); push(t.dueDate || '');
+                    // 【v22.60】起止日期也纳入指纹（改任务时间后要能重绘）
+                    push(t.startDate || ''); push(t.endDate || ''); push(t.planDate || '');
                 });
                 // 【v22.20 #6】补上报告内容/模板、收件箱、长期完成度：
                 // 原来指纹只含 projects/tasks，云端改了报告和收件箱后 30 秒内不会重绘对应页面。
@@ -5873,7 +5880,30 @@ function renderHome(mc) {
         const pen = f.filter(p => calcStatus(p.nodes) === 'pending'),
             prog = f.filter(p => calcStatus(p.nodes) === 'progress'),
             done = f.filter(p => calcStatus(p.nodes) === 'done');
-        const tasks = appData.tasks.filter(t => !t.completed);
+        // 【v22.60】「今日待办」口径修正：原来只是「全部未完成任务」，远期任务混进来，
+        //   名不副实。现在分两层并按顺序展示：
+        //     ① 今日推进（用户星标）——永远置顶
+        //     ② 今天到期/今天排程/已逾期 的任务
+        //     ③ 其余未完成任务（保留可见，但标注日期，避免「以前的待办突然消失」）
+        //   不变的是：列表内容 = 未完成任务全集（不隐藏任何东西），只调整顺序与标注。
+        const _allOpen = appData.tasks.filter(t => !t.completed);
+        const _todayStr = fmtLocal(new Date());
+        const _focusIds = (function() {
+            try { return (loadTodayFocus().ids || []).map(String); } catch (e) { return []; }
+        })();
+        const _dueOf = function(t) { return String(t.dueDate || t.planDate || t.startDate || '').slice(0, 10); };
+        const _rankOf = function(t) {
+            if (_focusIds.indexOf(String(t.id)) >= 0) return 0;      // ① 今日推进
+            const d = _dueOf(t);
+            if (d && d <= _todayStr) return 1;                        // ② 今天/逾期
+            return 2;                                                 // ③ 其它未完成
+        };
+        const tasks = _allOpen.slice().sort(function(a, b) {
+            const ra = _rankOf(a), rb = _rankOf(b);
+            if (ra !== rb) return ra - rb;
+            const da = _dueOf(a) || '9999-99-99', db = _dueOf(b) || '9999-99-99';
+            return String(da).localeCompare(String(db));
+        });
 
         // ===== 【v21.1】移动端筛选下拉框替代横滑 pill =====
         const _isMobile = window.innerWidth <= 768;
@@ -6143,6 +6173,22 @@ function renderHome(mc) {
             });
             p.status = 'done';
             p.doneDate = today;
+            // 【v22.60】一并完成该项目的「附加节点」（nodeIndex=-1 的模板外插单任务）。
+            //   原来只处理 p.nodes，而附加任务不算进度（calcStatus 只看 p.nodes）→
+            //   项目能直接被归档，附加任务却仍未完成，被一起锁进归档区再也点不到。
+            //   这里在有附加任务时把它们一并标完成（用户点「✅ 完成」的语义就是"这个项目做完了"）。
+            try {
+                (appData.tasks || []).forEach(t => {
+                    if (!t || String(t.projectId) !== String(pid)) return;
+                    if (Number(t.nodeIndex) !== -1) return;
+                    if (t.completed) return;
+                    t.completed = true;
+                    t.completedDate = today;
+                    t.endDate = today;
+                    markTaskDoneEdited(t);
+                    markModified(t);
+                });
+            } catch (e) { console.warn('[v22.60] 完成附加节点失败:', e); }
             markProjectNodesEdited(p);   // 【v21.27】本地节点改动标记，上传前合并以本地为准
             markModified(p);   // 【v21.59】记录级修改时间戳
             saveData();
@@ -6315,8 +6361,12 @@ function renderHome(mc) {
                 appData.shelved.push({ projectData: _shelvedData, reason: reason.trim(),
                                        shelvedAt: fmtLocal(), pauseUntil: _pu || '' });
                 appData.projects = appData.projects.filter(pr => pr.id !== pid);
+                // 【v22.60】先抓项目下的 task id，再移除 tasks（否则后面查不到）
+                const _shelvedTids = appData.tasks.filter(t => t.projectId === pid).map(t => String(t.id));
                 appData.tasks = appData.tasks.filter(t => t.projectId !== pid);
                 saveData();
+                // 【v22.60】同步清掉这些任务的排程片段，避免日历/桌面今日安排残留
+                try { deletePlansForProject(pid, _shelvedTids, false); } catch (e) { console.warn('[v22.60] 搁置项目排程隐藏失败:', e); }
                 syncSettlementsWithProjects();
                 renderHome(document.getElementById('mainContent'));
                 showToast('✅ 项目已搁置' + (_pu ? ('，预计 ' + _pu + ' 恢复') : ''));
@@ -6333,8 +6383,12 @@ function renderHome(mc) {
                 markModified(_archivedData);   // 【v21.59】记录级修改时间戳（归档归属变更）
                 appData.archived.push({ projectData: _archivedData, archivedAt: fmtLocal() });
                 appData.projects = appData.projects.filter(pr => pr.id !== pid);
+                // 【v22.60】先抓项目下的 task id，再移除 tasks（否则后面查不到）
+                const _projTids = appData.tasks.filter(t => t.projectId === pid).map(t => String(t.id));
                 appData.tasks = appData.tasks.filter(t => t.projectId !== pid);
                 saveData();
+                // 【v22.60】同步清掉这些任务的排程片段，避免日历/桌面今日安排残留
+                try { deletePlansForProject(pid, _projTids, true); } catch (e) { console.warn('[v22.60] 清理归档项目排程失败:', e); }
                 syncSettlementsWithProjects();
                 renderHome(document.getElementById('mainContent'));
                 showToast('✅ 项目已归档');
@@ -6351,13 +6405,96 @@ function renderHome(mc) {
                 markModified(_terminatedData);   // 【v21.59】记录级修改时间戳（终止归属变更）
                 appData.terminated.push({ projectData: _terminatedData, reason: reason.trim(), terminatedAt: fmtLocal() });
                 appData.projects = appData.projects.filter(pr => pr.id !== pid);
+                // 【v22.60】先抓项目下的 task id，再移除 tasks（否则后面查不到）
+                const _termTids = appData.tasks.filter(t => t.projectId === pid).map(t => String(t.id));
                 appData.tasks = appData.tasks.filter(t => t.projectId !== pid);
                 saveData();
+                // 【v22.60】同步清掉这些任务的排程片段，避免日历/桌面今日安排残留
+                try { deletePlansForProject(pid, _termTids, true); } catch (e) { console.warn('[v22.60] 清理终止项目排程失败:', e); }
                 syncSettlementsWithProjects();
                 renderHome(document.getElementById('mainContent'));
                 showToast('✅ 项目已终止');
             }, function() {});
         }
+
+// 【v22.60】按项目清理云端 task_plans 排程片段（项目搁置/归档/终止时调用）。
+//   原实现只从 appData.tasks 移除该项目的任务，但 task_plans 里的片段不动 →
+//   日历周/日视图和桌面「今日安排」还画着已离开主表的项目，看起来「项目都没了、
+//   任务还在」。这里按 tasks 的 project_id 反查 task_id 再删片段（先写墓碑）。
+function deletePlansForProject(pid, taskIds, hardDelete) {
+    if (!pid) return Promise.resolve(0);
+    // ① 待处理的 task_id：优先用调用方传入（移除 tasks 之前抓的），否则现查本地
+    let tids = (Array.isArray(taskIds) ? taskIds : []).map(String).filter(Boolean);
+    if (!tids.length) {
+        tids = (appData.tasks || []).filter(function(t) {
+            return t && String(t.projectId) === String(pid);
+        }).map(function(t) { return String(t.id); }).filter(Boolean);
+    }
+    if (!tids.length) return Promise.resolve(0);
+    // ② 先把内存里的时段缓存摘掉 —— 日历立即不再画（两种模式都做）
+    const _purgeMemCache = function(ids) {
+        try {
+            const _idSet = new Set(ids.map(String));
+            Object.keys(_wbSlotsPlanMap || {}).forEach(function(d) {
+                ['am', 'pm'].forEach(function(sl) {
+                    if (_wbSlotsPlanMap[d] && Array.isArray(_wbSlotsPlanMap[d][sl])) {
+                        _wbSlotsPlanMap[d][sl] = _wbSlotsPlanMap[d][sl].filter(function(p) {
+                            return !(p && _idSet.has(String(p.id)));
+                        });
+                    }
+                });
+            });
+        } catch (e) { console.warn('[v22.60] 清理项目时段缓存失败:', e); }
+    };
+    // 【v22.60】软模式（搁置）：只从显示层摘掉，云端片段原样保留。
+    //   原因：搁置是可以恢复的（restartS 会挂回任务），而恢复流程不重建排程 →
+    //   真删后恢复回来的项目任务一条日程都没有，只能全部重排。
+    if (!hardDelete) {
+        let _n = 0;
+        Object.keys(_wbSlotsPlanMap || {}).forEach(function(d) {
+            ['am', 'pm'].forEach(function(sl) {
+                (_wbSlotsPlanMap[d][sl] || []).forEach(function(p) {
+                    if (p && p.task_id && tids.indexOf(String(p.task_id)) >= 0) _n++;
+                });
+            });
+        });
+        if (!supabaseClient || !getSupabaseConfig()) return Promise.resolve(0);
+        return supabaseClient.from('task_plans').select('id,task_id').limit(1000)
+          .then(function(res) {
+              if (res.error) { console.warn('[v22.60] 读 task_plans 失败:', res.error); return 0; }
+              const ids = (res.data || []).filter(function(r) {
+                  return r && r.task_id && tids.indexOf(String(r.task_id)) >= 0;
+              }).map(function(r) { return String(r.id); }).filter(Boolean);
+              _purgeMemCache(ids);
+              console.log('[v22.60] 搁置项目 ' + pid + ' → 云端排程保留 ' + ids.length + ' 条（恢复后可直接复用）');
+              return 0;
+          })
+          .catch(function(e) { console.warn('[v22.60] 搁置项目排程处理异常:', e); return 0; });
+    }
+    if (!supabaseClient || !getSupabaseConfig()) return Promise.resolve(0);
+    return supabaseClient.from('task_plans').select('id,task_id').limit(1000)
+      .then(function(res) {
+        if (res.error) { console.warn('[v22.60] 读 task_plans 失败:', res.error); return 0; }
+        const ids = (res.data || []).filter(function(r) {
+            return r && r.task_id && tids.indexOf(String(r.task_id)) >= 0;
+        }).map(function(r) { return String(r.id); }).filter(Boolean);
+        if (!ids.length) return 0;
+        const _write = (typeof writePlanTombstones === 'function')
+            ? writePlanTombstones(ids).catch(function(e) {
+                  console.warn('[v22.60] 项目墓碑写入失败（仍继续删除）:', e); return false; })
+            : Promise.resolve(true);
+        return _write.then(function() {
+            return supabaseClient.from('task_plans').delete().in('id', ids)
+              .then(function(del) {
+                if (del.error) { console.warn('[v22.60] 删除项目排程失败:', del.error); return 0; }
+                _purgeMemCache(ids);
+                console.log('[v22.60] 项目 ' + pid + ' 已清理排程片段 ' + ids.length + ' 条');
+                return ids.length;
+              });
+        });
+      })
+      .catch(function(e) { console.warn('[v22.60] 删除项目排程异常:', e); return 0; });
+}
 
 function deleteTask(tid) {
     showConfirm('确认删除此待办？', function() {
@@ -6365,10 +6502,73 @@ function deleteTask(tid) {
         // 【v2修复】记录“墓碑”：上传时只精确删除这条任务，避免误删云端其他任务
         if (!appData._deletedTaskIds) appData._deletedTaskIds = [];
         if (appData._deletedTaskIds.indexOf(tid) === -1) appData._deletedTaskIds.push(tid);
+        // 【v22.60】连带删除该任务的排程片段（task_plans）。
+        //   原实现只删 tasks 行 + 写墓碑，task_plans 不动 →
+        //   日历周/日视图和桌面「今日安排」里那条时段还在，看起来「删了还在」。
+        //   与桌面 v22.54 的 _delete_tasks_orphaned_by_plan_delete 对称。
+        //   先写 plan 墓碑再删云端行：桌面端 _upload_plans 上传前会读墓碑剔除旧片段，
+        //   否则桌面本地残留的旧片段会被重新 POST 回云端（「删了又冒出来」）。
+        try { deletePlansForTask(tid); } catch (e) { console.warn('[v22.60] 删除关联排程失败:', e); }
+        // 【v22.60】同步把该任务从「今日推进」里摘掉。
+        //   否则 notes(id='today_focus') 里留着已删任务的 id：桌面端读回去
+        //   排序时对着不存在的任务占位，焦点计数（今日推进 n/3）也是错的。
+        try {
+            const _f = loadTodayFocus();
+            if ((_f.ids || []).some(x => String(x) === String(tid))) {
+                _f.ids = _f.ids.filter(x => String(x) !== String(tid));
+                saveTodayFocus(_f);
+            }
+        } catch (e) { console.warn('[v22.60] 清理今日推进失败:', e); }
         saveData(true);
         renderPage(currentPage);
         showToast('✅ 已删除并同步云端');
     }, function() {});
+}
+
+// 【v22.60】按 task_id 删除云端 task_plans 排程片段（写墓碑，跨端生效）。
+function deletePlansForTask(tid) {
+    if (!tid) return Promise.resolve(0);
+    if (!supabaseClient || !getSupabaseConfig()) return Promise.resolve(0);
+    return supabaseClient.from('task_plans').select('id').eq('task_id', String(tid)).limit(200)
+      .then(function(res) {
+        if (res.error) { console.warn('[v22.60] 读 task_plans 失败:', res.error); return 0; }
+        const ids = (res.data || []).map(function(r) { return String(r.id); }).filter(Boolean);
+        if (!ids.length) return 0;
+        // ① 先写墓碑（桌面端 _upload_plans 上传前会读云端墓碑剔除旧片段，
+        //   否则桌面本地残留的旧片段会被重新 POST 回云端 → 「删了又冒出来」）。
+        //   这一步与桌面 delete_plan 的 add_plan_tombstone 对称。
+        let _tombPromise = Promise.resolve(true);
+        try {
+            if (typeof writePlanTombstones === 'function') {
+                _tombPromise = writePlanTombstones(ids).catch(function(e) {
+                    console.warn('[v22.60] 墓碑写入失败（仍继续删除）:', e);
+                    return false;
+                });
+            }
+        } catch (e) { console.warn('[v22.60] 墓碑写入异常:', e); }
+        return _tombPromise.then(function() {
+        return supabaseClient.from('task_plans').delete().in('id', ids)
+          .then(function(del) {
+            if (del.error) { console.warn('[v22.60] 删除排程片段失败:', del.error); return 0; }
+            // ② 同步清掉内存缓存，日历立即不再画
+            try {
+              const _idSet = new Set(ids);
+              Object.keys(_wbSlotsPlanMap || {}).forEach(function(d) {
+                ['am', 'pm'].forEach(function(sl) {
+                  if (_wbSlotsPlanMap[d] && Array.isArray(_wbSlotsPlanMap[d][sl])) {
+                    _wbSlotsPlanMap[d][sl] = _wbSlotsPlanMap[d][sl].filter(function(p) {
+                      return !(p && _idSet.has(String(p.id)));
+                    });
+                  }
+                });
+              });
+            } catch (e) { console.warn('[v22.60] 清理时段缓存失败:', e); }
+            console.log('[v22.60] 已删除任务 ' + tid + ' 的排程片段 ' + ids.length + ' 条');
+            return ids.length;
+          });
+        });
+      })
+      .catch(function(e) { console.warn('[v22.60] 删除排程异常:', e); return 0; });
 }
         function editTask(tid) {
             const t = appData.tasks.find(tt => tt.id === tid);
@@ -10408,8 +10608,38 @@ function renderSettlement(mc) {
               .then(function(res) {
                 const map = {};
                 if (!res.error && res.data) {
+                    // 【v22.60】隐藏「属于搁置项目」的片段：
+                    //   项目被搁置后，其任务的排程片段仍留在云端（恢复时要直接复用，
+                    //   所以不硬删），但不该再画在日历上。
+                    //   判定依据刻意**只用搁置项目的 task id 集合**，而不是
+                    //   「不在 appData.tasks 里就隐藏」——后者会误伤时序窗口：
+                    //   桌面刚记的单已写 task_plans、网页这边 tasks 还没拉回来时，
+                    //   片段会被无辜隐藏（用户以为记丢了）。
+                    let _hiddenTaskIds = null;
+                    try {
+                        _hiddenTaskIds = new Set();
+                        (appData.shelved || []).forEach(function(s) {
+                            const pd = s && s.projectData;
+                            if (!pd) return;
+                            ((pd.tasks || []).forEach(function(t) {
+                                if (t && t.id) _hiddenTaskIds.add(String(t.id));
+                            }));
+                            // 兜底：按 projectId 认领（旧数据没有 tasks 快照时）
+                            (appData.tasks || []).forEach(function(t) {
+                                if (t && t.id && String(t.projectId) === String(pd.id)) {
+                                    _hiddenTaskIds.add(String(t.id));
+                                }
+                            });
+                        });
+                        // 终止/归档项目的任务已硬删，不存在残留问题；这里不再叠加判定
+                    } catch (e) { _hiddenTaskIds = null; }
                     // 【v22.12】周/日视图同样折叠旧劈分片段，避免同一任务上下午重复显示
                     _slotsCollapseSplits(res.data, _wbSlotsCfg || WB_DEFAULT_PLAN_CFG).forEach(function(p) {
+                        // 【v22.60】属于搁置项目的片段 → 不画（云端保留，恢复即可复用）
+                        if (_hiddenTaskIds && p && p.task_id
+                            && _hiddenTaskIds.has(String(p.task_id))) {
+                            return;
+                        }
                         const d = (p.plan_date || '').slice(0, 10);
                         if (!d) return;
                         const sl = (p.slot === 'pm') ? 'pm' : 'am';
