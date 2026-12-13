@@ -61,7 +61,12 @@
          · syncToSupabase 的完成态单调合并改拉 completed_date 列；
          · 完成日优先级改为 云端真实值 > 本地已有值 > 今天；
          · 云端旧 schema 无该列时自动退回旧查询，不阻断上传。 -->
-    <meta name="app-version" content="22.55">
+    <!-- 【v22.56 桌面新建任务正式立项】桌面 v22.51 起「记插单 → 新建任务」会补建
+         tasks 行（带 task_id），网页端配套修三处：
+         · 上传过滤放行 project_id 为空的任务（原先被整批丢弃 → 任务从未进云端）；
+         · 拉取前快照补全整行、拉取后把"本机新建且尚未上云"的任务插回（防凭空消失）；
+         · 「桌面看板新增的任务」栏改按 source='new' 取，并加「已立项」徽标。 -->
+    <meta name="app-version" content="22.56">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -1692,6 +1697,30 @@ function hasPendingMod(rec) {
     if (!rec || !rec._modAt) return false;
     return (Date.now() - rec._modAt) < _MOD_TTL;
 }
+// ===== 【v22.56】本机新建任务登记 =====
+// 用途：新建的任务在"上传成功"之前遇到一次拉取，会被云端任务列表整表替换抹掉
+//   （拉取前 capturePendingMods 只保护"云端已有行"的字段，不保护本机新建行）。
+//   这里登记新建任务的 id，拉取后若云端确实还没有它，就把整条任务插回本地。
+// 只登记"本机新建"的任务 → 不会复活别处删掉的任务（那是墓碑机制管的）。
+function markNewTask(t) {
+    if (!t || !t.id) return;
+    if (!appData._newTaskIds) appData._newTaskIds = [];
+    if (appData._newTaskIds.indexOf(String(t.id)) < 0) appData._newTaskIds.push(String(t.id));
+    markModified(t);
+    try { saveData(); } catch (e) {}
+}
+function isNewTaskPending(id) {
+    return !!(appData._newTaskIds && appData._newTaskIds.some(x => String(x) === String(id)));
+}
+function clearNewTaskIfUploaded(ids) {
+    if (!appData._newTaskIds || !appData._newTaskIds.length) return;
+    const _set = new Set((ids || []).map(x => String(x)));
+    const before = appData._newTaskIds.length;
+    appData._newTaskIds = appData._newTaskIds.filter(x => !_set.has(String(x)));
+    if (appData._newTaskIds.length !== before) {
+        console.log('🗂️ 本机新建任务已上云，移出待复活登记 ' + (before - appData._newTaskIds.length) + ' 条');
+    }
+}
 // 清除所有待上传标记（上传成功后调用）
 function clearModMarks() {
     const strip = (arr) => (arr || []).forEach(r => { if (r) delete r._modAt; });
@@ -1763,7 +1792,16 @@ function capturePendingMods() {
             planDate: t.planDate || null,
             dueDate: t.dueDate || null,
             weekLabel: t.weekLabel || '',
-            monthLabel: t.monthLabel || ''
+            monthLabel: t.monthLabel || '',
+            // 【v22.56】补整行字段：云端还没有这条任务时（刚新建、上传未成功），
+            //   restorePendingMods 需要靠它把整条任务重新插回本地，否则任务会凭空消失。
+            title: t.title || '',
+            projectId: (t.projectId === undefined ? null : t.projectId),
+            nodeIndex: (t.nodeIndex === undefined ? -1 : t.nodeIndex),
+            score: t.score || 0,
+            est_min: t.est_min || 0,
+            origin: t.origin || '',
+            nextAction: t.nextAction || ''
         };
     });
     return m;
@@ -1796,9 +1834,37 @@ function restorePendingMods(m) {
     // 拉取时 appData.tasks 被云端整体替换 → 本机的 completed 被冲掉，这里改回本机值。
     const tids = Object.keys(m.tasks || {});
     tids.forEach(id => {
-        const t = (appData.tasks || []).find(x => x && x.id === id);
-        if (!t) return;
+        let t = (appData.tasks || []).find(x => x && x.id === id);
         const e = m.tasks[id];
+        if (!t) {
+            // 【v22.56】云端还没有这条任务（刚新建、上传尚未成功）：
+            //   旧实现直接 return → 任务被拉取整表替换后彻底消失。
+            //   现在把本机新建的任务整条插回（只针对本机新建登记过的 id，
+            //   避免复活别处删掉的任务）。
+            if (!e || !e.title || !isNewTaskPending(id)) return;
+            if ((appData._deletedTaskIds || []).some(x => String(x) === String(id))) return;
+            t = {
+                id: id,
+                projectId: (e.projectId === undefined ? null : e.projectId),
+                nodeIndex: (e.nodeIndex === undefined ? -1 : e.nodeIndex),
+                title: e.title,
+                score: e.score || 0,
+                est_min: e.est_min || 0,
+                origin: e.origin || '',
+                nextAction: e.nextAction || '',
+                completed: !!e.completed,
+                completedDate: e.completedDate || null,
+                dueDate: e.dueDate || null,
+                weekLabel: e.weekLabel || '',
+                monthLabel: e.monthLabel || '',
+                planDate: e.planDate || null,
+                startDate: e.startDate || null,
+                endDate: e.endDate || null
+            };
+            appData.tasks = appData.tasks || [];
+            appData.tasks.push(t);
+            console.log('🛡️ 本机新建任务尚未上云，已重新插回：' + id + '（' + (e.title || '') + '）');
+        }
         t.completed = e.completed;
         t.completedDate = e.completedDate;
         t.endDate = e.endDate;
@@ -4222,7 +4288,13 @@ async function syncToSupabase(createSnapshotFlag = false) {
         if (_allTasksBefore !== tasksData.length) {
             console.log('📤 增量上传：任务 ' + _allTasksBefore + ' 条 → 仅发送 ' + tasksData.length + ' 条（本机改动过的）');
         }
-        tasksData = tasksData.filter(t => projectIds.has(t.project_id));
+        // 【v22.56】无项目归属的任务（project_id 为空）必须放行：
+        //   桌面「记插单 → 新建任务」与网页「转入安排 / 附加到项目」建的
+        //   都是模板外附加任务（node_index=-1、project_id=null），
+        //   原先这道过滤会把它们整批丢弃 → 任务从未真正进过云端，
+        //   下次拉取被云端列表整表替换时就凭空消失（用户实测"转入后看不到"）。
+        //   只放行 project_id 为空的；指向已删除项目的仍然丢弃（避免脏外键）。
+        tasksData = tasksData.filter(t => !t.project_id || projectIds.has(t.project_id));
         // 【v21.23 修复】原来把"指向不存在项目的日志"直接丢弃。这样不仅该日志永远同步不上
         // （每次拉取又被云端旧数据覆盖），更糟的是：只要漏过一条，它会带着 project_id 进入
         // batch upsert，PostgREST 的 upsert 是**整批事务**，任意一条违反 work_logs_project_id_fkey
@@ -4565,6 +4637,12 @@ async function syncToSupabase(createSnapshotFlag = false) {
             // 【v21.59】云端已确认接收 → 清除"本机待上传"标记（含任务完成态快照）
             clearModMarks();
             appData._modAtPending = {};
+            // 【v22.56】本机新建的任务已确认上云 → 移出"待复活"登记
+            try {
+                const _okTaskIds = new Set((tasksData || []).map(t => String(t.id)));
+                (Array.from(_cloudTaskIds || [])).forEach(x => _okTaskIds.add(String(x)));
+                clearNewTaskIfUploaded(Array.from(_okTaskIds));
+            } catch (e) {}
             try { localStorage.setItem(STORAGE_KEY, JSON.stringify(appData)); } catch (e) {}
             _pendingUpload = false;   // 已成功上传，清除“有待上传修改”标记
             // 上传成功后创建版本快照（仅手动上传时），并重新加载云端数据
@@ -6006,7 +6084,7 @@ function renderHome(mc) {
                 est_min: nodeEstMin(node)
             };
             appData.tasks.push(t);
-            markModified(t);   // 【v22.48】新任务打本地改动标记，避免云同步合并被冲掉
+            markNewTask(t);   // 【v22.48】新任务打本地改动标记；【v22.56】并登记"本机新建"，防止上传前被拉取抹掉
             return t;
         }
         // 仅带出紧邻的下一个未完成节点，不连环生成一串（节点耗时不一，一次铺太多反而乱）
@@ -8879,7 +8957,7 @@ function renderSettlement(mc) {
                 weekLabel: getWeekLabel(day), monthLabel: getMonthLabel(day),
                 planDate: start, startDate: start, endDate: due, completedDate: null
             });
-            markModified(appData.tasks[appData.tasks.length - 1]);
+            markNewTask(appData.tasks[appData.tasks.length - 1]);
             saveData();
             syncSettlementsWithProjects();
             // 分完即从待转入列表消失（与「转入安排」一致，避免堆积）
@@ -8941,7 +9019,7 @@ function renderSettlement(mc) {
                     completedDate: null
                 };
                 appData.tasks.push(_newTask);
-                markModified(_newTask);
+                markNewTask(_newTask);   // 【v22.56】登记本机新建，上传成功前不会被拉取抹掉
                 saveData();
             } catch (e) {
                 console.error('[v22.54] 转入建任务失败:', e);
@@ -9283,8 +9361,14 @@ function renderSettlement(mc) {
             const projKind = _deskProjectKind(t);
             const projSelect = '<select class="form-input" id="dt_proj_' + id + '" style="flex:1;min-width:150px;" title="关联项目（工作台项目节点/任务）">'
                 + _deskProjectOptions(projVal, projKind) + '</select>';
+            // 【v22.56】已立项徽标：桌面新建的任务现在同时是一条正式任务（tasks 行），
+            //   已在「任务分配页 / 今日待办 / 周报」里可见，这里标注一下避免重复困惑。
+            const filedTag = t.task_id
+                ? '<span class="tag" style="background:#E0F2F1;color:#00897B;white-space:nowrap;" title="已正式立项为任务，已出现在任务分配页 / 今日待办 / 周报">✅ 已立项</span>'
+                : '';
             return '<div class="ui22-desk-row">'
                 + '<input class="form-input" id="dt_title_' + id + '" value="' + esc(t.title || '') + '" style="flex:2;min-width:150px;" placeholder="任务名">'
+                + filedTag
                 + projSelect
                 + '<input class="form-input" type="number" min="1" max="10" id="dt_score_' + id + '" value="' + (t.score || 5) + '" style="width:62px;" title="积分">'
                 + '<input class="form-input" type="number" min="5" max="6000" step="5" id="dt_est_' + id + '" value="' + (t.est_min || 60) + '" style="width:84px;" title="估时(分钟)" oninput="_syncSameTaskEst(\'' + id + '\', this.value)">'
@@ -9313,7 +9397,10 @@ function renderSettlement(mc) {
         }
         function loadDeskTasks(cb) {
             if (!supabaseClient || !getSupabaseConfig()) { _wbDeskTasks = []; if (cb) cb(); return; }
-            supabaseClient.from('task_plans').select('*').is('task_id', null)
+            // 【v22.56】不再按 task_id is null 取：桌面 v22.51 起「新建任务」会补建
+            //   tasks 行，排程行带上了 task_id；若仍按 is null 取，桌面记的单会从这一栏
+            //   整体消失。改为按 source='new' 取（桌面「记插单 → 新建任务」的写死判据）。
+            supabaseClient.from('task_plans').select('*').eq('source', 'new')
               .order('plan_date', { ascending: true }).limit(300)
               .then(function(res) {
                 if (!res.error && res.data) {
