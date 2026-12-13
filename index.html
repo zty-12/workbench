@@ -55,7 +55,9 @@
          · 拉取时不再用 fmtLocal() 把缺失的完成日期臆造成"今天"；
          · 完成日缺失时兜底优先取截止/结束日（dueDate/endDate），不再取开始日；
          · 排程 done 行无日期不再默认计入本周；节点无完成日用任务/项目完成日兜底。 -->
-    <meta name="app-version" content="22.53">
+    <!-- 【v22.54 转入即立项】网页端「转入安排」同时写 tasks 行，
+         转入的任务不再只出现在日历里；转入超时放宽到 30 秒避免误报失败。 -->
+    <meta name="app-version" content="22.54">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -8900,19 +8902,64 @@ function renderSettlement(mc) {
             const hardEl = document.getElementById('ib_hard_' + id);
             const isHard = hardEl ? !!hardEl.checked : !!item.isHardDeadline;
             const dueDate = g('ib_due_') || item.dueDate || '';
+            // 【v22.54 关键修复】转入安排 = 正式立项 + 排程（两处都要写）。
+            //   原实现只写 task_plans，而 task_plans 只是"日历时段"的数据源，
+            //   于是转入的任务在「任务分配」「首页今日待办」「项目卡片」等
+            //   读 tasks 的视图里全都看不到（用户实测：只在日历视图部分显示）。
+            //   现在：先在 appData.tasks 建一条（nodeIndex=-1，不计入模板节点进度），
+            //   拿到 task id 后再排程；排程行带上 task_id，
+            //   日历便只画一次（不会被"长期任务自动填充"再画一条长条）。
+            let _newTask = null;
+            try {
+                const _pid = (_owner.indexOf('extra:') === 0) ? _owner.slice(6) : (item.projectId || null);
+                const _now = new Date();
+                const _day0 = fmtLocal(_now);
+                _newTask = {
+                    id: getNextId(), projectId: _pid, nodeIndex: -1, title: title,
+                    score: score, est_min: est, origin: item.origin || '',
+                    nextAction: nextAction, isHardDeadline: isHard,
+                    dueDate: dueDate || '', completed: false,
+                    weekLabel: getWeekLabel(_now), monthLabel: getMonthLabel(_now),
+                    planDate: _day0, startDate: _day0, endDate: dueDate || _day0,
+                    completedDate: null
+                };
+                appData.tasks.push(_newTask);
+                markModified(_newTask);
+                saveData();
+            } catch (e) {
+                console.error('[v22.54] 转入建任务失败:', e);
+                _newTask = null;
+            }
             const payload = { title: title, score: score, est_min: est,
-                              task_id: item.task_id || null, source: proj === 'inbox' ? 'inbox' : proj,
+                              task_id: (_newTask ? _newTask.id : (item.task_id || null)),
+                              source: proj === 'inbox' ? 'inbox' : proj,
                               note: nextAction, reason: nextAction,
                               isHardDeadline: isHard, dueDate: dueDate };
-            withTimeoutFallback(commitInboxToPlans([payload]), 15000, false).then(function(ok) {
+            // 【v22.54】超时 15s → 30s：写入链路有 5 次网络往返（读排程/读配置/探列/写/删），
+            //   15 秒太紧，超时会被误报成"转入未完成"，而写入其实还在继续
+            //   （用户以为失败再点一次 → 同一任务重复排进日程）。
+            withTimeoutFallback(commitInboxToPlans([payload]), 30000, false).then(function(ok) {
                 if (!ok) {
                     finish();
                     // 【v22.47】转入失败时先把这一行的编辑内容落盘，避免「白改一场」
                     _persistInboxFields(id, _collectInboxFields(id)).catch(function(e) {
                         console.warn('[v22.47] 转入失败后保存编辑内容异常:', e);
                     });
-                    showToast('⚠️ 转入未完成，请检查网络后重试（收件箱项已保留）');
+                    showToast('⚠️ 转入未在 30 秒内完成，请先看日历：可能已经排进去了，别重复点');
                     return;
+                }
+                // 【v22.54】把实际排到的日期回填到任务行，让任务分配页与日历口径一致
+                if (_newTask && ok && ok.placed && ok.placed[String(_newTask.id)]) {
+                    try {
+                        const _d = String(ok.placed[String(_newTask.id)]).slice(0, 10);
+                        if (_d) {
+                            _newTask.startDate = _d;
+                            _newTask.planDate = _d;
+                            if (!_newTask.endDate || _newTask.endDate < _d) _newTask.endDate = _d;
+                            markModified(_newTask);
+                            saveData();
+                        }
+                    } catch (e) { console.warn('[v22.54] 回填任务日期异常:', e); }
                 }
                 // 【v22.22】计划写成功后，收件箱清理必须真正落地才算完成：
                 //   ① 云端定点摘除（读-改-写，不整份覆盖）
@@ -9046,6 +9093,12 @@ function renderSettlement(mc) {
                     const newRows = r.plans.filter(function(p) { return (p.plan_date || '') >= today; });
                     const newIds = {};
                     newRows.forEach(function(p) { newIds[p.id] = 1; });
+                    // 【v22.54】回传「每条任务实际排到哪天」：转入方据此把日期回填到任务行，
+                    //   否则任务分配页显示的时间段会和日历里的实际排期对不上。
+                    const placed = {};
+                    newRows.forEach(function(p) {
+                        if (p.task_id) placed[String(p.task_id)] = String(p.plan_date || '').slice(0, 10);
+                    });
                     // 需要清掉的旧片段：今天及以后、未完成、且不在新结果里
                     const staleIds = existing.filter(function(p) {
                         return (p.plan_date || '') >= today && p.status !== 'done' && !newIds[p.id];
@@ -9070,15 +9123,15 @@ function renderSettlement(mc) {
                             if (cols.src) row.source = p.source;
                             return row;
                         });
-                        if (!payload.length) return true;
+                        if (!payload.length) return { ok: true, placed: {} };
                         return supabaseClient.from('task_plans').upsert(payload, { onConflict: 'id' })
                           .then(function(up) {
                             if (up.error) { console.error('[v22.5] 写入排程失败:', up.error); return false; }
-                            if (!staleIds.length) return true;
+                            if (!staleIds.length) return { ok: true, placed: placed };
                             // 先写新再删旧：中断时最坏是重复，不会丢数据
                             return supabaseClient.from('task_plans').delete().in('id', staleIds)
-                              .then(function() { return true; })
-                              .catch(function(e) { console.error('[v22.5] 清理旧片段失败:', e); return true; });
+                              .then(function() { return { ok: true, placed: placed }; })
+                              .catch(function(e) { console.error('[v22.5] 清理旧片段失败:', e); return { ok: true, placed: placed }; });
                           }).catch(function(e) { console.error('[v22.5] 写入排程异常:', e); return false; });
                     });
                 });
