@@ -79,7 +79,8 @@
          根因：editTaskDates 只改 tasks 行，从不动 task_plans 排程片段。
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
-    <meta name="app-version" content="22.60">
+    <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
+    <meta name="app-version" content="22.61">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -289,6 +290,24 @@ body { background:var(--bg); display:flex; height:100vh; overflow:hidden; color:
 .log-input-area { flex:1; display:flex; flex-direction:column; }
 .log-input-area textarea { width:100%; padding:12px; border:1px solid var(--border); border-radius:var(--radius-sm); font-size:13px; background:#fafcff; transition:border 0.2s; flex:1; }
 .log-input-area textarea:focus { border-color:var(--primary); outline:none; box-shadow:0 0 0 3px rgba(26,58,92,0.08); }
+/* ===== v22.61 个人休假 ===== */
+.slot-leave { background: repeating-linear-gradient(135deg, rgba(245,158,11,0.10) 0, rgba(245,158,11,0.10) 6px, rgba(245,158,11,0.03) 6px, rgba(245,158,11,0.03) 12px) !important; }
+.slot-leave-tag { display:inline-flex; align-items:center; gap:4px; font-size:11px; color:#b45309; background:rgba(245,158,11,0.16); border:1px solid rgba(245,158,11,0.35); border-radius:6px; padding:2px 6px; margin-bottom:4px; }
+.slot-leave-x { border:none; background:none; color:#b45309; cursor:pointer; font-size:13px; line-height:1; padding:0 1px; }
+.slot-leave-x:hover { color:#92400e; }
+.slot-leave-cell-add { float:right; margin-left:4px; }
+.slot-leave-add { position:absolute; right:3px; bottom:3px; border:1px dashed rgba(148,163,184,0.5); background:rgba(255,255,255,0.75); color:#94a3b8; border-radius:5px; font-size:11px; cursor:pointer; line-height:1.6; width:18px; padding:0; opacity:0; transition:opacity .15s; }
+.slot-cell:hover .slot-leave-add { opacity:1; }
+.slot-leave-add:hover { border-color:#f59e0b; color:#b45309; background:#fffbeb; }
+.slot-leave-undo { margin-top:10px; padding:8px 12px; border:1px solid rgba(245,158,11,0.35); background:rgba(245,158,11,0.08); border-radius:8px; font-size:12px; color:#b45309; display:flex; align-items:center; gap:8px; }
+.leave-pick { display:flex; gap:8px; flex-wrap:wrap; margin:10px 0 16px; }
+.leave-pick button { border:1px solid var(--border,#e2e8f0); background:var(--card,#fff); color:var(--text,#334155); border-radius:8px; padding:8px 14px; font-size:13px; cursor:pointer; }
+.leave-pick button.on { border-color:#f59e0b; background:#fffbeb; color:#b45309; font-weight:600; }
+.leave-task-list { max-height:260px; overflow:auto; border:1px solid var(--border,#e2e8f0); border-radius:8px; margin:10px 0 16px; }
+.leave-task-list label { display:flex; align-items:center; gap:8px; padding:8px 12px; font-size:13px; border-bottom:1px solid var(--border,#f1f5f9); cursor:pointer; }
+.leave-task-list label:last-child { border-bottom:none; }
+.leave-task-list label:hover { background:rgba(245,158,11,0.06); }
+.leave-task-list .lv-old { color:var(--muted-foreground,#94a3b8); margin-left:auto; font-size:12px; }
 .modal-overlay { position:fixed; inset:0; background:rgba(15,23,42,0.45); backdrop-filter:blur(4px); z-index:9999; display:flex !important; align-items:center; justify-content:center; animation:fadeOverlay 0.2s; padding:20px; }
 .modal { display:block !important; background:#fff; border-radius:16px; padding:24px; width:92%; max-width:680px; max-height:85vh; overflow-y:auto; box-shadow:0 25px 50px rgba(0,0,0,0.20); animation:modalIn 0.25s ease; position:relative; }
 @keyframes fadeOverlay { from { opacity:0; } to { opacity:1; } }
@@ -599,7 +618,7 @@ tr.settlement-default { border-left:4px solid #adb5bd; }
 .slot-dayhead.slot-today .slot-dnum { color:var(--primary); }
 .slot-dayhead.slot-today .slot-dow { color:var(--primary); }
 .slot-dayhead.slot-rest .slot-dnum { color:#94a3b8; }
-.slot-cell { background:#f8fafc; border:1px solid #eef2f7; border-radius:10px; padding:6px 7px;
+.slot-cell { position:relative; background:#f8fafc; border:1px solid #eef2f7; border-radius:10px; padding:6px 7px;
   transition:background .18s, border-color .18s; overflow-y:auto; }
 .slot-cell.slot-rest { background:rgba(148,163,184,0.10); }
 .slot-cell.slot-today { border-color:rgba(21,101,192,0.28); background:rgba(21,101,192,0.045); }
@@ -1643,6 +1662,218 @@ function wbIsWorkday(d) {
     const w = d.getDay();
     return w !== 0 && w !== 6;                              // 周一~周五为工作日
 }
+
+// ===== 【v22.61】个人休假（年假/事假/病假），支持上午/下午/全天 =====
+// 数据与网页共用 plan_settings 表的 leave_rules 键（value 为 JSON：{items:[...], updatedAt}）。
+// 每条：{ id, date:'YYYY-MM-DD', slot:'am'|'pm'|'full', kind:'annual'|'personal'|'sick'|'other', note }
+let WB_LEAVES = { items: [], updatedAt: 0 };
+let _leaveLoading = false;
+const LEAVE_CACHE_KEY = 'leave_rules_cache_v1';
+const LEAVE_KIND_LABEL = { annual: '年假', personal: '事假', sick: '病假', other: '其它' };
+function _leaveNormalize(obj) {
+    const o = obj && typeof obj === 'object' ? obj : {};
+    const items = Array.isArray(o.items) ? o.items : [];
+    return { items: items.filter(function(x){ return x && /^\d{4}-\d{2}-\d{2}$/.test(String(x.date||'')); }).map(function(x){
+        return { id: String(x.id || ('lv_' + x.date + '_' + (x.slot||'full'))),
+                 date: String(x.date), slot: (x.slot === 'am' || x.slot === 'pm') ? x.slot : 'full',
+                 kind: LEAVE_KIND_LABEL[x.kind] ? x.kind : 'annual', note: String(x.note || '') };
+    }), updatedAt: Number(o.updatedAt || 0) };
+}
+function wbLeaveForSlot(dateStr, slot) {
+    // 返回该日期该时段命中的休假记录（full 命中上下午，am/pm 只命中对应时段），无则 null
+    const ds = String(dateStr || '').slice(0, 10);
+    if (!ds || !WB_LEAVES.items.length) return null;
+    let half = null;
+    for (let i = 0; i < WB_LEAVES.items.length; i++) {
+        const it = WB_LEAVES.items[i];
+        if (it.date !== ds) continue;
+        if (it.slot === 'full') return it;
+        if (it.slot === slot) half = half || it;
+    }
+    return half;
+}
+function wbSlotAvailable(d, slot) {
+    // 时段级可工作判断：先看法定节假日/周末，再看个人休假。返回 false 表示该时段不可用。
+    if (typeof wbIsWorkday === 'function' && !wbIsWorkday(d)) return false;
+    return !wbLeaveForSlot(fmtLocal(d), slot);
+}
+function wbLeaveApply(obj) {
+    const n = _leaveNormalize(obj);
+    const cur = Number(WB_LEAVES.updatedAt || 0);
+    if (n.updatedAt >= cur) {
+        WB_LEAVES = n;
+        try { localStorage.setItem(LEAVE_CACHE_KEY, JSON.stringify(WB_LEAVES)); } catch (e) {}
+    }
+}
+function wbLeaveLoadLocal() {
+    try {
+        const c = localStorage.getItem(LEAVE_CACHE_KEY);
+        if (c) WB_LEAVES = _leaveNormalize(JSON.parse(c));
+    } catch (e) {}
+}
+async function refreshLeaves() {
+    if (_leaveLoading) return;
+    if (!supabaseClient || !getSupabaseConfig()) { wbLeaveLoadLocal(); return; }
+    _leaveLoading = true;
+    try {
+        const { data, error } = await supabaseClient.from('plan_settings')
+            .select('key,value,updated_at').eq('key', 'leave_rules').maybeSingle();
+        if (error) throw error;
+        if (data && data.value) {
+            const v = typeof data.value === 'string' ? JSON.parse(data.value) : data.value;
+            v.updatedAt = v.updatedAt || (data.updated_at ? Date.parse(data.updated_at) : Date.now());
+            wbLeaveApply(v);
+        } else { wbLeaveLoadLocal(); }
+    } catch (e) {
+        console.warn('⚠️ 休假数据云端同步失败，回退本地缓存：', e);
+        wbLeaveLoadLocal();
+    } finally { _leaveLoading = false; }
+}
+async function saveLeaves(items) {
+    const payload = _leaveNormalize({ items: items, updatedAt: Date.now() });
+    WB_LEAVES = payload;
+    try { localStorage.setItem(LEAVE_CACHE_KEY, JSON.stringify(WB_LEAVES)); } catch (e) {}
+    if (!supabaseClient || !getSupabaseConfig()) return true;
+    const { error } = await supabaseClient.from('plan_settings')
+        .upsert({ key: 'leave_rules', value: { items: payload.items, updatedAt: payload.updatedAt } },
+                { onConflict: 'key' });
+    if (error) { console.error('保存休假失败', error); return false; }
+    return true;
+}
+
+// ---------- 标记休假交互 ----------
+function wbLeaveMark(dateStr, slot) {
+    const openPick = function(kind) {
+        // 找该时段受影响的未完成任务（task_plans 中 planned/carried）
+        const arr = (((_wbSlotsPlanMap || {})[dateStr] || {})[slot] || []).filter(function(p){
+            return p.status === 'planned' || p.status === 'carried';
+        });
+        const kindLabel = LEAVE_KIND_LABEL[kind] || '休假';
+        let body = '<h3 style="font-size:16px;margin-bottom:6px;">标记' + kindLabel + '</h3>'
+            + '<p style="font-size:13px;color:var(--muted-foreground,#64748b);margin-bottom:8px;">' + dateStr + ' · ' + (slot === 'am' ? '上午' : '下午') + '</p>';
+        if (arr.length) {
+            body += '<p style="font-size:13px;margin-bottom:4px;">以下任务落在该时段，是否一起顺延到下一可用工作日？</p>'
+                + '<div class="leave-task-list">';
+            arr.forEach(function(p, i) {
+                body += '<label><input type="checkbox" class="lv-task" data-id="' + esc(p.id || '') + '" checked> '
+                    + esc(p.title || '（无标题）') + '<span class="lv-old">' + (p.est_min || 0) + '分</span></label>';
+            });
+            body += '</div>';
+        } else {
+            body += '<p style="font-size:13px;color:var(--muted-foreground,#64748b);margin-bottom:14px;">该时段暂无已排任务。</p>';
+        }
+        body += '<div class="confirm-actions"><button class="btn btn-ghost" id="lvCancel">取消</button>'
+            + '<button class="btn btn-primary" id="lvOk">确认标记</button></div>';
+        const overlay = createModal('<div class="modal" style="max-width:480px;">' + body + '</div>', function(){});
+        document.getElementById('lvCancel').onclick = function(){ overlay.remove(); };
+        document.getElementById('lvOk').onclick = async function() {
+            const chosen = {};
+            (document.querySelectorAll('.lv-task') || []).forEach(function(cb){ if (cb.checked) chosen[cb.dataset.id] = 1; });
+            const affected = arr.filter(function(p){ return chosen[String(p.id)]; });
+            // 存撤销快照：只保留会被顺延的那些行的原始 plan_date/slot/seq
+            if (affected.length) {
+                wbLeaveSaveUndo(affected.map(function(p){
+                    return { id: p.id, plan_date: p.plan_date, slot: p.slot, seq: p.seq,
+                             est_min: p.est_min, seg_min: p.seg_min, title: p.title,
+                             task_id: p.task_id, status: p.status };
+                }));
+            }
+            const items = WB_LEAVES.items.slice();
+            items.push({ id: 'lv_' + Date.now() + '_' + Math.floor(Math.random()*1000),
+                         date: dateStr, slot: slot, kind: kind, note: '' });
+            const ok = await saveLeaves(items);
+            overlay.remove();
+            if (!ok) { showAlert('休假已标记到本地，但云端保存失败，请检查同步后重试。'); }
+            // 顺延受影响任务：把这些 task_plans 行改成下一个可用工作日，保持同 slot
+            if (affected.length) await wbLeaveShiftPlans(affected, slot);
+            // 重绘时段视图
+            if (typeof _slotsReload === 'function') _slotsRender(true);
+            else if (typeof renderCalendar === 'function') renderCalendar();
+            else location.reload();
+        };
+    };
+    // 先选类型
+    let body = '<h3 style="font-size:16px;margin-bottom:6px;">标记休假</h3>'
+        + '<p style="font-size:13px;color:var(--muted-foreground,#64748b);margin-bottom:4px;">' + dateStr + ' · ' + (slot === 'am' ? '上午' : '下午') + ' — 请选择类型</p>'
+        + '<div class="leave-pick">'
+        + '<button data-k="annual">年假</button><button data-k="personal">事假</button>'
+        + '<button data-k="sick">病假</button><button data-k="other">其它</button></div>'
+        + '<div class="confirm-actions"><button class="btn btn-ghost" id="lvPickCancel">取消</button></div>';
+    const overlay = createModal('<div class="modal" style="max-width:420px;">' + body + '</div>', function(){});
+    document.getElementById('lvPickCancel').onclick = function(){ overlay.remove(); };
+    (overlay.querySelectorAll('.leave-pick button') || []).forEach(function(b){
+        b.onclick = function(){ overlay.remove(); openPick(b.dataset.k); };
+    });
+}
+async function wbLeaveShiftPlans(affected, slot) {
+    if (!supabaseClient || !getSupabaseConfig() || !affected.length) return;
+    // 从最晚受影响的日期开始，逐条找到下一个可用工作日（跳过法定休息+个人休假）
+    const byDate = {};
+    affected.forEach(function(p){ byDate[p.plan_date] = 1; });
+    let cursor = new Date(Math.min.apply(null, Object.keys(byDate).map(function(d){ return parseLocal(d).getTime(); })));
+    const maxDay = 60;
+    for (let n = 0; n < maxDay; n++) {
+        const okAll = Object.keys(byDate).every(function(d){
+            const t = new Date(cursor.getFullYear(), cursor.getMonth(), cursor.getDate());
+            return t > parseLocal(d) && wbSlotAvailable(t, slot);
+        });
+        if (okAll) break;
+        cursor.setDate(cursor.getDate() + 1);
+    }
+    const targetDate = fmtLocal(cursor);
+    for (let i = 0; i < affected.length; i++) {
+        const p = affected[i];
+        const { error } = await supabaseClient.from('task_plans')
+            .update({ plan_date: targetDate, updated_at: new Date().toISOString() })
+            .eq('id', p.id);
+        if (error) console.error('顺延任务失败', p.id, error);
+    }
+    showAlert('已将 ' + affected.length + ' 个任务顺延到 ' + targetDate + '（"今日安排"会随之更新）。');
+}
+async function wbLeaveRemove(id) {
+    const it = WB_LEAVES.items.find(function(x){ return x.id === id; });
+    if (!it) return;
+    showConfirm('取消 ' + it.date + ' 的' + (LEAVE_KIND_LABEL[it.kind] || '休假') + '标记？\n（已顺延的任务不会自动移回，可点顶部"一键还原"）', async function(){
+        const items = WB_LEAVES.items.filter(function(x){ return x.id !== id; });
+        await saveLeaves(items);
+        if (typeof _slotsReload === 'function') _slotsRender(true);
+        else if (typeof renderCalendar === 'function') renderCalendar();
+        else location.reload();
+    });
+}
+async function wbLeaveUndo() {
+    const u = wbLeaveTakeUndo();
+    if (!u || !u.plans.length) { showAlert('没有可还原的顺延记录。'); return; }
+    showConfirm('还原 ' + u.plans.length + ' 个任务到休假前的日期？', async function(){
+        let ok = 0;
+        for (let i = 0; i < u.plans.length; i++) {
+            const p = u.plans[i];
+            const { error } = await supabaseClient.from('task_plans')
+                .update({ plan_date: p.plan_date, slot: p.slot, seq: p.seq, updated_at: new Date().toISOString() })
+                .eq('id', p.id);
+            if (!error) ok++;
+        }
+        wbLeaveClearUndo();
+        showAlert('已还原 ' + ok + ' 个任务。');
+        if (typeof _slotsReload === 'function') _slotsRender(true);
+        else location.reload();
+    });
+}
+
+// ---------- 顺延快照：记录标记休假前的 task_plans，供"一键还原" ----------
+const LEAVE_UNDO_KEY = 'leave_undo_v1';
+function wbLeaveSaveUndo(plans) {
+    try { localStorage.setItem(LEAVE_UNDO_KEY, JSON.stringify({ ts: Date.now(), plans: plans })); } catch (e) {}
+}
+function wbLeaveTakeUndo() {
+    try {
+        const u = JSON.parse(localStorage.getItem(LEAVE_UNDO_KEY) || 'null');
+        if (u && Array.isArray(u.plans)) return u;
+    } catch (e) {}
+    return null;
+}
+function wbLeaveClearUndo() { try { localStorage.removeItem(LEAVE_UNDO_KEY); } catch (e) {} }
+
 function wbNextWorkday(d) { const x = new Date(d.getFullYear(), d.getMonth(), d.getDate()); while (!wbIsWorkday(x)) x.setDate(x.getDate() + 1); return x; }
 function wbPrevWorkday(d) { const x = new Date(d.getFullYear(), d.getMonth(), d.getDate()); while (!wbIsWorkday(x)) x.setDate(x.getDate() - 1); return x; }
 
@@ -4828,7 +5059,7 @@ async function syncToSupabase(createSnapshotFlag = false) {
             let _needWorkLogPull = false;  // 【v21.36】完整拉取被跳过时，仍需单独补拉工作日志（跨设备）
             console.log('🔵 开始加载数据...');
             const configured = initSupabase();
-            if (configured) refreshHolidays();  // 【v21.57】启动时拉取云端节假日（失败静默回退内置）
+            if (configured) { refreshHolidays(); refreshLeaves(); }  // 【v21.57】启动时拉取云端节假日（失败静默回退内置）
 
             // 【v21.17 修复】localStorage 键值可能被手动改坏，JSON.parse 失败会让 loadData 抛错 → 整页白屏。包 try 兜底。
             let _uploadMode = null, _syncMode = null;
@@ -10531,7 +10762,8 @@ function renderSettlement(mc) {
                 }
                 while (remaining > 0 && guard < 400) {
                     guard++;
-                    const cap = _slotsSlotMinutes(cfg, fmtLocal(day), cur);
+                    // 【v22.61】休假时段容量归零 → 任务自动顺延到下一可用时段
+                    const cap = (typeof wbLeaveForSlot === 'function' && wbLeaveForSlot(fmtLocal(day), cur)) ? 0 : _slotsSlotMinutes(cfg, fmtLocal(day), cur);
                     const key = fmtLocal(day) + '_' + cur;
                     const left = cap - (used[key] || 0);
                     if (left <= 0) {
@@ -10733,6 +10965,7 @@ function renderSettlement(mc) {
         // 多条长期任务按到期日(紧急)优先排序，在剩余容量内均分（每条都能显示、总量仍填满），
         // 均分不足 30 分钟时则依次整段分配。纯展示层计算，不写云端。
         function _slotsLongAlloc(ds, slot, cfg, arr) {
+            if (typeof wbLeaveForSlot === 'function' && wbLeaveForSlot(ds, slot)) return []; // 【v22.61】休假时段不自动排长期任务
             const cap = _slotsSlotMinutes(cfg, ds, slot);
             let used = 0;
             (arr || []).forEach(function(p) {
@@ -10861,7 +11094,8 @@ function renderSettlement(mc) {
                 const ds = fmtLocal(d);
                 const isToday = ds === todayStr;
                 const rest = (typeof wbIsWorkday === 'function') ? !wbIsWorkday(d) : (d.getDay() === 0 || d.getDay() === 6);
-                html += '<div class="slot-h slot-dayhead' + (isToday ? ' slot-today' : '') + (rest ? ' slot-rest' : '') + '">'
+                const dayLeave = (typeof wbLeaveForSlot === 'function') ? (wbLeaveForSlot(ds, 'am') && wbLeaveForSlot(ds, 'pm')) : null;
+                html += '<div class="slot-h slot-dayhead' + (isToday ? ' slot-today' : '') + (rest ? ' slot-rest' : '') + (dayLeave ? ' slot-leave' : '') + '" title="' + (dayLeave ? '个人休假' : '') + '">'
                     + '<span class="slot-dow">' + dow[i] + '</span>'
                     + '<span class="slot-dnum">' + (d.getMonth() + 1) + '/' + d.getDate() + '</span></div>';
             });
@@ -10876,6 +11110,7 @@ function renderSettlement(mc) {
                 days.forEach(function(d) {
                     const ds = fmtLocal(d);
                     const rest = (typeof wbIsWorkday === 'function') ? !wbIsWorkday(d) : (d.getDay() === 0 || d.getDay() === 6);
+                    const lv = (typeof wbLeaveForSlot === 'function') ? wbLeaveForSlot(ds, slot) : null;
                     const arr = ((_wbSlotsPlanMap[ds] || {})[slot]) || [];
                     if (arr.length) anyPlan = true;
                     // 【v22.17】长期任务按剩余容量自动填入上午/下午（插单先占，长期填剩余）
@@ -10883,8 +11118,13 @@ function renderSettlement(mc) {
                     const alloc = rest ? [] : _slotsLongAlloc(ds, slot, cfg, arr);
                     if (alloc.length) anyPlan = true;
                     const total = arr.length + alloc.length;
-                    const cls = 'slot-cell' + (rest ? ' slot-rest' : '') + (ds === todayStr ? ' slot-today' : '') + (total ? '' : ' slot-empty');
+                    const cls = 'slot-cell' + (rest ? ' slot-rest' : '') + (lv ? ' slot-leave' : '') + (ds === todayStr ? ' slot-today' : '') + (total ? '' : ' slot-empty');
                     html += '<div class="' + cls + '" data-ds="' + ds + '" data-slot="' + slot + '">';
+                    if (lv) {
+                        html += '<div class="slot-leave-tag" title="' + esc(lv.note || (LEAVE_KIND_LABEL[lv.kind] || '休假')) + '">'
+                            + (LEAVE_KIND_LABEL[lv.kind] || '休假') + (lv.slot === 'full' ? '' : (lv.slot === 'am' ? '·上午' : '·下午'))
+                            + '<button class="slot-leave-x" onclick="wbLeaveRemove(\'' + lv.id + '\')" title="取消休假">×</button></div>';
+                    }
                     const shown = arr.slice(0, 4);
                     shown.forEach(function(p) {
                         const st = p.status || 'planned';
@@ -10922,10 +11162,17 @@ function renderSettlement(mc) {
                             });
                         }
                     }
+                    if (!lv && !rest) {
+                        html += '<button class="slot-leave-add" data-ds="' + ds + '" data-slot="' + slot + '" onclick="wbLeaveMark(this.dataset.ds,this.dataset.slot)" title="标记休假">假</button>';
+                    }
                     html += '</div>';
                 });
             });
             html += '</div>';
+            var _leaveUndo = (typeof wbLeaveTakeUndo === 'function') ? wbLeaveTakeUndo() : null;
+            if (_leaveUndo) {
+                html += '<div class="slot-leave-undo">⏱ 因休假顺延的任务 <button class="btn btn-xs" onclick="wbLeaveUndo()">一键还原</button></div>';
+            }
             if (!anyPlan) {
                 html += '<div class="slot-empty-hint">这一周还没有<b>今日安排</b>数据。'
                     + '在桌面看板点「记插单」把任务排进上午/下午，或在网页<b>收件箱</b>转入任务，'
