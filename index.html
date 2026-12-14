@@ -73,6 +73,7 @@
          同时指向同一个任务，而 _slotsDoneTasks 没有排除「已在时段安排里出现过的任务」。
          修法：_slotsDoneTasks 复用 _slotsPlainTasks 的 inPlan 去重机制，
          先按 task_id 匹配，再按「标题 + 日期」兜底匹配（桌面 task_id 为 null 的场景）。 -->
+    <!-- 【v22.63】首页项目看板：隐藏容器 #kanbanGrid 最右侧那条竖滚动条的视觉（列自身滚动条保留，滚动能力不变，仅 scrollbar-width:none）。 -->
     <!-- 【v22.62 任务时间详情】任务分配页 📅 按钮 + 日历任务条点击 → 统一弹窗：
          · 排程日期（plan_date）、时段（全天/上午/下午，默认全天=保持原样）、完成日期（completed_date，可清空）；
          · 已完成任务允许改时段（只改排程显示位置，不动完成态/复盘口径）；
@@ -84,7 +85,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.62">
+    <meta name="app-version" content="22.63">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -523,6 +524,9 @@ tr.settlement-default { border-left:4px solid #adb5bd; }
 .home-body-grid .home-col-todo .card { flex:1 1 auto; min-height:0; }
 .home-body-grid .card > .card-header { flex:0 0 auto; }
 .home-body-grid #kanbanGrid { flex:1 1 auto; min-height:0; max-height:none; overflow-y:auto; }
+    /* 【v22.63】只隐藏容器那条最右侧滚动条的视觉，列 .kanban-col 自己的滚动条保留；overflow-y 仍是 auto，滚动能力不变 */
+    .home-body-grid #kanbanGrid { scrollbar-width:none; -ms-overflow-style:none; }
+    .home-body-grid #kanbanGrid::-webkit-scrollbar { width:0; height:0; display:none; }
 .home-body-grid .home-col-todo #focusHost { flex:0 0 auto; }
 .home-body-grid .home-col-todo .todo-list-wrap { flex:1 1 auto; min-height:0; overflow-y:auto; }
 .home-body-grid .home-col-todo .todo-quickbar { flex:0 0 auto; }
