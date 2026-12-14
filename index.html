@@ -73,6 +73,10 @@
          同时指向同一个任务，而 _slotsDoneTasks 没有排除「已在时段安排里出现过的任务」。
          修法：_slotsDoneTasks 复用 _slotsPlainTasks 的 inPlan 去重机制，
          先按 task_id 匹配，再按「标题 + 日期」兜底匹配（桌面 task_id 为 null 的场景）。 -->
+    <!-- 【v22.62 任务时间详情】任务分配页 📅 按钮 + 日历任务条点击 → 统一弹窗：
+         · 排程日期（plan_date）、时段（全天/上午/下午，默认全天=保持原样）、完成日期（completed_date，可清空）；
+         · 已完成任务允许改时段（只改排程显示位置，不动完成态/复盘口径）；
+         · syncPlanTimeForTask 改 plan_date+slot；syncCompletedDateForTask 改 tasks.completed_date。 -->
     <!-- 【v22.59 任务日期与排程同步】任务分配页改日期时，同步云端 task_plans 的 plan_date。
          背景（用户实测）：桌面改了日期 → 网页端任务分配页没变（桌面 v22.53 修），
          用户在网页端又改了一次 → 日历里同一个任务出现在两个位置（"显示了两个任务"）。
@@ -80,7 +84,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.61">
+    <meta name="app-version" content="22.62">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -629,6 +633,7 @@ tr.settlement-default { border-left:4px solid #adb5bd; }
 .slot-task .st-dot { width:6px; height:6px; border-radius:50%; background:#3b6df0; flex-shrink:0; }
 .slot-task .st-title { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--text-primary,#1e293b); }
 .slot-task .st-meta { font-size:10px; color:var(--text-secondary,#64748b); flex-shrink:0; font-variant-numeric:tabular-nums; }
+.slot-task:hover { box-shadow:0 1px 5px rgba(15,23,42,0.13); border-color:#94a3b8; }
 .slot-task.st-done { background:rgba(16,185,129,0.09); border-color:rgba(16,185,129,0.22); }
 .slot-task.st-done .st-dot { background:#10b981; }
 .slot-task.st-done .st-title { color:#047857; text-decoration:line-through; text-decoration-color:rgba(16,185,129,0.5); }
@@ -6863,6 +6868,125 @@ function deletePlansForTask(tid) {
               });
         }
 
+        // ===== 【v22.62】任务时间详情：同步 plan_date + slot（已完成任务也允许改） =====
+        // 只改排程片段的日期与时段，绝不碰 status / recorded_min / est_min（完成态与复盘口径是既成事实）。
+        // slotMode: 'auto'（全天=保持原样只改日期） / 'am' / 'pm'
+        function syncPlanTimeForTask(tid, newDate, slotMode) {
+            if (!tid || !newDate) return Promise.resolve(0);
+            if (!supabaseClient || !getSupabaseConfig()) return Promise.resolve(0);
+            return supabaseClient.from('task_plans').select('id,plan_date,slot,status')
+              .eq('task_id', String(tid)).limit(200)
+              .then(function(res) {
+                if (res.error) {
+                    console.error('[v22.62] 读 task_plans 失败:', res.error);
+                    return 0;
+                }
+                const rows = res.data || [];
+                if (!rows.length) return 0;
+                const ids = rows.map(function(r) { return String(r.id); });
+                const patch = { plan_date: newDate };
+                if (slotMode === 'am' || slotMode === 'pm') patch.slot = slotMode;
+                // 注意：不按 done 过滤——用户明确要求已完成任务也能改排程时段；
+                // 只改日期+时段，不动 status/recorded_min，周报完成口径不受影响。
+                return supabaseClient.from('task_plans')
+                  .update(patch).in('id', ids)
+                  .then(function(up) {
+                    if (up.error) { console.error('[v22.62] 更新排程时间失败:', up.error); return 0; }
+                    console.log('[v22.62] 已同步 ' + ids.length + ' 条排程时间 → ' + newDate + ' slot=' + (slotMode||'保持'));
+                    return ids.length;
+                  }).catch(function(e) { console.error('[v22.62] 排程时间同步异常:', e); return 0; });
+              }).catch(function(e) { console.error('[v22.62] 排程时间同步异常:', e); return 0; });
+        }
+        // 改 tasks.completed_date：newDate 为空串表示清空（仅改完成日期，不改 completed 状态；
+        // 取消完成请走现有 toggleTask，避免两套口径）。
+        function syncCompletedDateForTask(tid, newDate) {
+            if (!tid) return Promise.resolve(false);
+            if (!supabaseClient || !getSupabaseConfig()) return Promise.resolve(false);
+            if (_tasksHasCompletedDate === false) {
+                showToast('⚠️ 云端 tasks 表无 completed_date 列，完成日期仅保存在本地');
+                return Promise.resolve(false);
+            }
+            const val = newDate ? String(newDate).slice(0, 10) : null;
+            return supabaseClient.from('tasks')
+              .update({ completed_date: val })
+              .eq('id', String(tid))
+              .then(function(up) {
+                if (up.error) { console.error('[v22.62] 更新完成日期失败:', up.error); return false; }
+                return true;
+              }).catch(function(e) { console.error('[v22.62] 完成日期同步异常:', e); return false; });
+        }
+        // 统一任务时间详情弹窗（任务分配页 📅 + 日历任务条 共用）。
+        // 时段三态：全天(auto，默认=保持排程原样只改日期) / 上午(am) / 下午(pm)。
+        function editTaskTime(tid) {
+            const t = (appData.tasks || []).find(function(tt) { return tt && tt.id === tid; });
+            if (!t) return;
+            const planDate = String(t.planDate || t.startDate || t.dueDate || '').slice(0, 10);
+            const doneDate = String(t.completedDate || '').slice(0, 10);
+            const statusHtml = t.completed
+                ? '<span class="tag" style="background:#DCFCE7;color:#166534;">已完成</span>'
+                : '<span class="tag" style="background:#F1F5F9;color:#475569;">待办</span>';
+            const html = '<div class="modal" style="max-width:460px;">'
+                + '<button class="close-btn" style="position:absolute;top:12px;right:16px;font-size:22px;cursor:pointer;color:#94a3b8;background:none;border:none;">✕</button>'
+                + '<h3 style="font-size:16px;margin-bottom:6px;">🕒 任务时间详情</h3>'
+                + '<p style="font-size:12px;color:var(--text-secondary);margin-bottom:14px;word-break:break-all;">' + esc(t.title || '') + ' ' + statusHtml + '</p>'
+                + '<div style="margin-bottom:12px;"><label style="font-size:12px;color:#64748b;display:block;margin-bottom:4px;">排程日期（日历显示日）</label>'
+                + '<input id="ettDate" type="date" value="' + esc(planDate) + '" style="width:100%;padding:8px 12px;border-radius:8px;border:1px solid #e2e8f0;font-size:14px;"></div>'
+                + '<div style="margin-bottom:12px;"><label style="font-size:12px;color:#64748b;display:block;margin-bottom:4px;">时段</label>'
+                + '<select id="ettSlot" style="width:100%;padding:8px 12px;border-radius:8px;border:1px solid #e2e8f0;font-size:14px;">'
+                + '<option value="auto" selected>全天（保持原样）</option>'
+                + '<option value="am">上午</option>'
+                + '<option value="pm">下午</option></select>'
+                + '<div style="font-size:11px;color:#94a3b8;margin-top:4px;">选“全天”只改日期、时段保持当前；选“上午/下午”按所选时段重新分配</div></div>'
+                + '<div style="margin-bottom:16px;"><label style="font-size:12px;color:#64748b;display:block;margin-bottom:4px;">完成日期</label>'
+                + '<input id="ettDone" type="date" value="' + esc(doneDate) + '" style="width:100%;padding:8px 12px;border-radius:8px;border:1px solid #e2e8f0;font-size:14px;">'
+                + '<div style="font-size:11px;color:#94a3b8;margin-top:4px;">留空表示清除完成日期（不影响完成状态；取消完成请用待办里的勾选）</div></div>'
+                + '<div class="confirm-actions"><button class="btn btn-ghost" id="ettCancelBtn">取消</button>'
+                + '<button class="btn btn-primary" id="ettOkBtn">保存</button></div></div>';
+            const overlay = createModal(html, function() {});
+            overlay.querySelector('#ettCancelBtn').addEventListener('click', function() { overlay.remove(); });
+            overlay.querySelector('#ettOkBtn').addEventListener('click', function() {
+                const nd = overlay.querySelector('#ettDate').value;
+                const slotMode = overlay.querySelector('#ettSlot').value;
+                const cd = overlay.querySelector('#ettDone').value;
+                if (!nd) { showAlert('请选择排程日期'); return; }
+                const oldPlan = String(t.planDate || t.startDate || t.dueDate || '').slice(0, 10);
+                const oldDone = String(t.completedDate || '').slice(0, 10);
+                const planChanged = (nd !== oldPlan) || (slotMode === 'am' || slotMode === 'pm');
+                const doneChanged = (cd !== oldDone);
+                // 本地先改，打标记防 30s 拉取回滚
+                t.planDate = nd; t.startDate = nd; t.dueDate = nd; t.endDate = nd;
+                if (doneChanged) t.completedDate = cd || null;
+                markModified(t); markTaskDoneEdited(t);
+                saveData();
+                overlay.remove();
+                renderPage(currentPage);
+                // 云端同步（并行，互不阻塞）
+                const jobs = [];
+                if (planChanged) jobs.push(syncPlanTimeForTask(t.id, nd, slotMode));
+                if (doneChanged) jobs.push(syncCompletedDateForTask(t.id, cd));
+                _slotsInvalidateCache();
+                if (typeof _slotsRender === 'function') _slotsRender(true);
+                Promise.all(jobs).then(function() {
+                    _slotsInvalidateCache();
+                    if (typeof _slotsRender === 'function') _slotsRender(true);
+                    showToast('✅ 任务时间已更新');
+                });
+            });
+        }
+        // 日历任务条点击：优先按 task_id 打开；没有 task_id 的按标题反查 tasks；再不行按排程片段临时构造。
+        function editTaskTimeByPlan(planId) {
+            let p = null;
+            const mp = _wbSlotsPlanMap || {};
+            Object.keys(mp).forEach(function(d) { ['am','pm'].forEach(function(sl) {
+                ((mp[d]||{})[sl]||[]).forEach(function(x) { if (String(x.id) === String(planId)) p = x; });
+            }); });
+            if (!p) return;
+            if (p.task_id) { editTaskTime(String(p.task_id)); return; }
+            const hit = (appData.tasks || []).find(function(t) { return t && t.title === p.title; });
+            if (hit) { editTaskTime(hit.id); return; }
+            showToast('⚠️ 该排程片段未关联任务，无法编辑完成日期');
+        }
+
         function editTaskDates(tid) {
             const t = appData.tasks.find(tt => tt.id === tid);
             if (!t) return;
@@ -7982,7 +8106,7 @@ function renderProjects(mc) {
                         <tbody>${[...appData.tasks].sort((a,b)=>{ if(a.completed!==b.completed) return a.completed?1:-1; const ta=a.startDate||a.dueDate||''; const tb=b.startDate||b.dueDate||''; return String(ta).localeCompare(String(tb)); }).map(t => {
                           const p = t.projectId ? appData.projects.find(pr=>pr.id===t.projectId) : null;
                           const pct = p ? getProgressPercent(p.nodes) : 0;
-                          return `<tr><td>${esc(t.title)}</td><td>${p ? esc(p.company)+'-'+esc(getTplName(p.templateId)) : '-'}</td><td><div class="progress-bar"><div class="progress-fill ${progressClass(pct)}" style="width:${pct}%;"></div></div></td><td>${t.weekLabel||t.monthLabel||'-'}</td><td>${(t.startDate||t.endDate) ? `${t.startDate||''} ~ ${t.endDate||t.dueDate||''}` : (t.dueDate||'')}</td><td>${t.completed?'<span style="color:#10b981;">✅完成</span>':'<span style="color:#94a3b8;">⏳待办</span>'}</td><td><button class="btn btn-xs" onclick="editTaskDates('${t.id}')" title="编辑起止时间">📅</button><button class="btn btn-xs" onclick="editTask('${t.id}')">✎</button><button class="btn btn-xs btn-ghost" onclick="deleteTask('${t.id}')">✕</button></td></tr>`;
+                          return `<tr><td>${esc(t.title)}</td><td>${p ? esc(p.company)+'-'+esc(getTplName(p.templateId)) : '-'}</td><td><div class="progress-bar"><div class="progress-fill ${progressClass(pct)}" style="width:${pct}%;"></div></div></td><td>${t.weekLabel||t.monthLabel||'-'}</td><td>${(t.startDate||t.endDate) ? `${t.startDate||''} ~ ${t.endDate||t.dueDate||''}` : (t.dueDate||'')}</td><td>${t.completed?'<span style="color:#10b981;">✅完成</span>':'<span style="color:#94a3b8;">⏳待办</span>'}</td><td><button class="btn btn-xs" onclick="editTaskTime('${t.id}')" title="编辑任务时间">📅</button><button class="btn btn-xs" onclick="editTask('${t.id}')">✎</button><button class="btn btn-xs btn-ghost" onclick="deleteTask('${t.id}')">✕</button></td></tr>`;
                         }).join('')}</tbody>
                       </table>
                     </div>
@@ -11129,7 +11253,7 @@ function renderSettlement(mc) {
                     shown.forEach(function(p) {
                         const st = p.status || 'planned';
                         const k = st === 'done' ? 'st-done' : (st === 'partial' ? 'st-part' : (st === 'carried' ? 'st-carry' : ''));
-                        html += '<div class="slot-task ' + k + '" title="' + esc(p.title || '') + '">'
+                        html += '<div class="slot-task ' + k + '" style="cursor:pointer;" onclick="editTaskTimeByPlan(\'' + esc(p.id || '') + '\')" title="' + esc(p.title || '') + '（点击编辑时间）">'
                             + '<span class="st-dot"></span>'
                             + '<span class="st-title">' + esc(p.title || '（无标题）') + '</span>'
                             + '<span class="st-meta">' + (p.est_min || 0) + '分·' + (p.score || 0) + '</span></div>';
@@ -11143,7 +11267,7 @@ function renderSettlement(mc) {
                             // 【v22.18】显示当天已记录的完成分钟（收工复盘逐条填）
                             const pr = longProgressOf(a.t.id, ds);
                             const prTxt = (pr && pr.min) ? (' · 已记' + pr.min + '分') : '';
-                            html += '<div class="slot-task st-plain" title="' + esc(a.t.title || '') + '（长期任务自动排入剩余时段）">'
+                            html += '<div class="slot-task st-plain" style="cursor:pointer;" onclick="editTaskTime(\'' + esc(a.t.id || '') + '\')" title="' + esc(a.t.title || '') + '（长期任务自动排入剩余时段）">'
                                 + '<span class="st-dot"></span>'
                                 + '<span class="st-title">' + esc(a.t.title || '（无标题）') + '</span>'
                                 + '<span class="st-meta">自动 ' + a.min + '分' + prTxt + '</span></div>';
@@ -11155,7 +11279,7 @@ function renderSettlement(mc) {
                         const doneTasks = _slotsDoneTasks(ds);
                         if (doneTasks.length) {
                             doneTasks.forEach(function(dt) {
-                                html += '<div class="slot-task st-task-done" title="' + esc(dt.title || '') + '（已完成任务，仅标记不占时段）">'
+                                html += '<div class="slot-task st-task-done" style="cursor:pointer;" onclick="editTaskTime(\'' + esc(dt.id || '') + '\')" title="' + esc(dt.title || '') + '（已完成任务，仅标记不占时段）">'
                                     + '<span class="st-dot"></span>'
                                     + '<span class="st-title">' + esc(dt.title || '（无标题）') + '</span>'
                                     + '<span class="st-meta">已完成</span></div>';
