@@ -85,7 +85,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.64">
+    <meta name="app-version" content="22.65">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -1705,6 +1705,176 @@ function wbSlotAvailable(d, slot) {
     // 时段级可工作判断：先看法定节假日/周末，再看个人休假。返回 false 表示该时段不可用。
     if (typeof wbIsWorkday === 'function' && !wbIsWorkday(d)) return false;
     return !wbLeaveForSlot(fmtLocal(d), slot);
+}
+
+// ===== 【v22.65/A 任务计时】净专注时长数据层 =====
+// 计时状态存 plan_settings.timer_state（云端 tasks 表无计时列，anon 无法 ALTER）。
+// 结构: { tasks: {tid: {runs:[{s,e}], actualMin, actualStartDate}}, active: {taskId, startedAt}|null, updatedAt }
+// 本地 task 对象只镜像展示字段 actualMin/actualStartDate/runs（mapTask 白名单不上云）。
+var WB_TIMER = { tasks: {}, active: null, updatedAt: 0 };
+var _timerLoading = false;
+var TIMER_STATE_KEY = 'wb_timer_state_v1';
+var _SHORT_SWITCH_MS = 2 * 60 * 1000;   // <2 分钟的短切换合并（ADR-002 宽限）
+
+function _timerNormalize(o) {
+    o = o && typeof o === 'object' ? o : {};
+    const tasks = {};
+    const src = o.tasks && typeof o.tasks === 'object' ? o.tasks : {};
+    Object.keys(src).forEach(function(k) {
+        const v = src[k] || {};
+        const runs = Array.isArray(v.runs) ? v.runs.filter(function(r) {
+            return r && r.s && (r.e === undefined || r.e === null || r.e !== '');
+        }) : [];
+        tasks[k] = {
+            runs: runs,
+            actualMin: Number(v.actualMin || 0),
+            actualStartDate: v.actualStartDate || (runs.length ? String(runs[0].s).slice(0, 10) : null)
+        };
+    });
+    let active = null;
+    if (o.active && o.active.taskId && o.active.startedAt) {
+        active = { taskId: o.active.taskId, startedAt: o.active.startedAt };
+    }
+    return { tasks: tasks, active: active, updatedAt: Number(o.updatedAt || 0) };
+}
+function wbTimerApply(obj) {
+    const n = _timerNormalize(obj);
+    if (n.updatedAt >= Number(WB_TIMER.updatedAt || 0)) {
+        WB_TIMER = n;
+        try { localStorage.setItem(TIMER_STATE_KEY, JSON.stringify(WB_TIMER)); } catch (e) {}
+        wbTimerMirrorToTasks();
+    }
+}
+function wbTimerLoadLocal() {
+    try {
+        const c = localStorage.getItem(TIMER_STATE_KEY);
+        if (c) { WB_TIMER = _timerNormalize(JSON.parse(c)); wbTimerMirrorToTasks(); }
+    } catch (e) {}
+}
+async function refreshTimers() {
+    if (_timerLoading) return;
+    if (!supabaseClient || !getSupabaseConfig()) { wbTimerLoadLocal(); return; }
+    _timerLoading = true;
+    try {
+        const { data, error } = await supabaseClient.from('plan_settings')
+            .select('key,value,updated_at').eq('key', 'timer_state').maybeSingle();
+        if (error) throw error;
+        if (data && data.value) {
+            const v = typeof data.value === 'string' ? JSON.parse(data.value) : data.value;
+            v.updatedAt = v.updatedAt || (data.updated_at ? Date.parse(data.updated_at) : Date.now());
+            wbTimerApply(v);
+        } else { wbTimerLoadLocal(); }
+    } catch (e) {
+        console.warn('⚠️ 计时状态云端同步失败，回退本地缓存：', e);
+        wbTimerLoadLocal();
+    } finally { _timerLoading = false; }
+}
+async function saveTimers() {
+    WB_TIMER.updatedAt = Date.now();
+    try { localStorage.setItem(TIMER_STATE_KEY, JSON.stringify(WB_TIMER)); } catch (e) {}
+    wbTimerMirrorToTasks();
+    if (!supabaseClient || !getSupabaseConfig()) return true;
+    const { error } = await supabaseClient.from('plan_settings')
+        .upsert({ key: 'timer_state', value: {
+            tasks: WB_TIMER.tasks, active: WB_TIMER.active, updatedAt: WB_TIMER.updatedAt
+        } }, { onConflict: 'key' });
+    if (error) { console.error('保存计时状态失败', error); return false; }
+    return true;
+}
+function wbTimerMirrorToTasks() {
+    // 把计时结果镜像到 appData.tasks（仅本地展示用，不上云）
+    (appData.tasks || []).forEach(function(t) {
+        if (!t) return;
+        const st = WB_TIMER.tasks[String(t.id)];
+        if (st) {
+            t.runs = st.runs; t.actualMin = st.actualMin;
+            t.actualStartDate = st.actualStartDate;
+        }
+    });
+}
+function calcActualMin(runs) {
+    if (!Array.isArray(runs)) return 0;
+    return runs.reduce(function(acc, r) {
+        if (!r || !r.s || !r.e) return acc;   // 未收尾的段不计入
+        const ms = new Date(r.e) - new Date(r.s);
+        return acc + (ms > 0 ? ms / 60000 : 0);
+    }, 0);
+}
+function wbFmtMin(min) {
+    min = Math.max(0, Math.round(Number(min || 0)));
+    if (min < 60) return min + ' 分钟';
+    const h = Math.floor(min / 60), m = min % 60;
+    return h + ' 小时' + (m ? ' ' + m + ' 分' : '');
+}
+function _timerRec(tid) {
+    const k = String(tid);
+    if (!WB_TIMER.tasks[k]) WB_TIMER.tasks[k] = { runs: [], actualMin: 0, actualStartDate: null };
+    return WB_TIMER.tasks[k];
+}
+function wbTimerSettle(tid, endIso) {
+    // 收尾指定任务当前未闭合的 run
+    const rec = _timerRec(tid);
+    const last = rec.runs[rec.runs.length - 1];
+    if (last && !last.e) last.e = endIso || new Date().toISOString();
+    rec.actualMin = calcActualMin(rec.runs);
+    if (rec.runs.length && rec.runs[0].s) rec.actualStartDate = String(rec.runs[0].s).slice(0, 10);
+    return rec;
+}
+function wbTimerCloseActive(endIso) {
+    // 跨天/切任务时收尾当前 active 段
+    const a = WB_TIMER.active;
+    if (!a) return;
+    wbTimerSettle(a.taskId, endIso);
+    WB_TIMER.active = null;
+}
+function wbTimerRollover() {
+    // 跨天自动收尾：active 段开始日 != 今天 → 在当日 23:59:59 截断（ADR-002）
+    const a = WB_TIMER.active;
+    if (!a || !a.startedAt) return;
+    const startDay = String(a.startedAt).slice(0, 10);
+    const today = new Date().toLocaleDateString('sv-SE');
+    if (startDay < today) {
+        const cut = startDay + 'T23:59:59';
+        wbTimerCloseActive(new Date(cut).toISOString());
+        saveTimers();
+        console.log('[v22.65] 计时跨天自动收尾:', a.taskId, '截于', cut);
+    }
+}
+function wbStartTimer(tid) {
+    // 开始/切换到某任务：先收尾当前 active（短切换宽限），再开新段
+    const now = new Date().toISOString();
+    const a = WB_TIMER.active;
+    if (a && a.taskId === String(tid)) return;  // 已在计时，忽略
+    if (a) {
+        // 短切换宽限：本次若切回同一任务且上一段 <2min，合并（撤销收尾）
+        wbTimerCloseActive(now);
+    }
+    const rec = _timerRec(tid);
+    rec.runs.push({ s: now });
+    WB_TIMER.active = { taskId: String(tid), startedAt: now };
+    saveTimers();
+    if (typeof showToast === 'function') showToast('▶ 已开始计时');
+}
+function wbPauseTimer(tid) {
+    const a = WB_TIMER.active;
+    if (!a || a.taskId !== String(tid)) return;
+    wbTimerCloseActive(new Date().toISOString());
+    saveTimers();
+    if (typeof showToast === 'function') showToast('⏸ 已暂停，净专注已保存');
+}
+function wbResumeTimer(tid) {
+    const a = WB_TIMER.active;
+    if (a && a.taskId === String(tid)) return;
+    wbStartTimer(tid);
+}
+function wbActiveElapsedMin() {
+    const a = WB_TIMER.active;
+    if (!a) return 0;
+    const ms = new Date() - new Date(a.startedAt);
+    return ms > 0 ? ms / 60000 : 0;
+}
+function wbTimerActiveTaskId() {
+    return WB_TIMER.active ? WB_TIMER.active.taskId : null;
 }
 function wbLeaveApply(obj) {
     const n = _leaveNormalize(obj);
@@ -5069,6 +5239,8 @@ async function syncToSupabase(createSnapshotFlag = false) {
             console.log('🔵 开始加载数据...');
             const configured = initSupabase();
             if (configured) { refreshHolidays(); refreshLeaves(); }  // 【v21.57】启动时拉取云端节假日（失败静默回退内置）
+            // 【v22.65/A】加载计时状态（本地先回填展示，云端拉取后按 updatedAt 裁决），跨天自动收尾
+            wbTimerLoadLocal(); refreshTimers(); wbTimerRollover();
 
             // 【v21.17 修复】localStorage 键值可能被手动改坏，JSON.parse 失败会让 loadData 抛错 → 整页白屏。包 try 兜底。
             let _uploadMode = null, _syncMode = null;
@@ -6944,10 +7116,35 @@ function deletePlansForTask(tid) {
                 + '<div style="margin-bottom:16px;"><label style="font-size:12px;color:#64748b;display:block;margin-bottom:4px;">完成日期</label>'
                 + '<input id="ettDone" type="date" value="' + esc(doneDate) + '" style="width:100%;padding:8px 12px;border-radius:8px;border:1px solid #e2e8f0;font-size:14px;">'
                 + '<div style="font-size:11px;color:#94a3b8;margin-top:4px;">留空表示清除完成日期（不影响完成状态；取消完成请用待办里的勾选）</div></div>'
+                // 【v22.65/A】净专注时长（只读）+ 计时控制（仅未完成）
+                + '<div style="margin-bottom:14px;padding:10px 12px;background:#f8fafc;border-radius:8px;">'
+                + '<div style="font-size:12px;color:#64748b;margin-bottom:6px;">净专注时长：<b id="ettActual" style="color:#0f172a;">' + wbFmtMin(Number(t.actualMin || 0)) + '</b>'
+                + '<span id="ettLive" style="font-size:11px;color:#16a34a;margin-left:8px;"></span></div>'
+                + (t.completed ? '' : '<div style="display:flex;gap:8px;">'
+                    + '<button type="button" class="btn btn-ghost" id="ettStartBtn">▶ 开始/切换</button>'
+                    + '<button type="button" class="btn btn-ghost" id="ettPauseBtn">⏸ 暂停</button>'
+                    + '<button type="button" class="btn btn-ghost" id="ettResumeBtn">▶ 继续</button></div>')
+                + '</div>'
                 + '<div class="confirm-actions"><button class="btn btn-ghost" id="ettCancelBtn">取消</button>'
                 + '<button class="btn btn-primary" id="ettOkBtn">保存</button></div></div>';
             const overlay = createModal(html, function() {});
             overlay.querySelector('#ettCancelBtn').addEventListener('click', function() { overlay.remove(); });
+            // 【v22.65/A】计时控制按钮
+            (function(){
+                var sb = overlay.querySelector('#ettStartBtn'), pb = overlay.querySelector('#ettPauseBtn'), rb = overlay.querySelector('#ettResumeBtn');
+                function refreshBtns(){
+                    var act = wbTimerActiveTaskId() === String(t.id);
+                    var live = overlay.querySelector('#ettLive');
+                    if (live) live.textContent = act ? ('计时中 +' + wbFmtMin(wbActiveElapsedMin())) : '';
+                    var base = Number((WB_TIMER.tasks[String(t.id)] || {}).actualMin || 0);
+                    var av = overlay.querySelector('#ettActual');
+                    if (av) av.textContent = wbFmtMin(base + (act ? wbActiveElapsedMin() : 0));
+                }
+                if (sb) sb.addEventListener('click', function(){ wbStartTimer(t.id); refreshBtns(); });
+                if (pb) pb.addEventListener('click', function(){ wbPauseTimer(t.id); refreshBtns(); });
+                if (rb) rb.addEventListener('click', function(){ wbResumeTimer(t.id); refreshBtns(); });
+                refreshBtns();
+            })();
             overlay.querySelector('#ettOkBtn').addEventListener('click', function() {
                 const nd = overlay.querySelector('#ettDate').value;
                 const slotMode = overlay.querySelector('#ettSlot').value;
@@ -7040,6 +7237,11 @@ function toggleTask(tid, chk) {
     if (chk) {
         t.completedDate = fmtLocal();
         t.endDate = t.completedDate;
+        // 【v22.65/A】完成时自动收尾正在计时的段，净专注落库（ADR-003 完成时结算）
+        if (typeof wbTimerCloseActive === 'function' && wbTimerActiveTaskId() === String(t.id)) {
+            wbTimerCloseActive(new Date().toISOString());
+            saveTimers();
+        }
     } else {
         t.completedDate = null;
         t.endDate = t.dueDate || t.planDate || null;
@@ -11059,11 +11261,12 @@ function renderSettlement(mc) {
                 all.forEach(function(t) {
                     if (!t || !t.completed) return;
                     if (t.id && inPlan[String(t.id)]) return;   // ① 已排程 → 不重复画
-                    const sd = String(t.startDate || t.planDate || t.dueDate || '').slice(0, 10);
-                    if (!sd) return;
-                    // 结束日：优先 endDate，其次 dueDate，缺失则只算开始日当天
-                    const ed = String(t.endDate || t.dueDate || sd).slice(0, 10);
-                    if (ds < sd || ds > ed) return;
+                    // 【v22.65/P0】灰条只画完成当天（旧逻辑按 [startDate,endDate] 铺满，
+                    //   导致休假日/周末也显示完成条）。完成日缺失则回退 startDate 兼容历史数据。
+                    const cd = String(t.completedDate || t.startDate || t.planDate || t.dueDate || '').slice(0, 10);
+                    if (!cd || cd !== ds) return;
+                    // 休假日/周末当天不画完成条
+                    if (typeof wbSlotAvailable === 'function' && !wbSlotAvailable(ds, 'full')) return;
                     // ② 兜底：同标题同日期已在排程里 → 同样不重复画
                     if (inPlanTitleDate[String(t.title || '') + '@' + ds]) return;
                     out.push(t);
