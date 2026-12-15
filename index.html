@@ -85,7 +85,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.65">
+    <meta name="app-version" content="22.66">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -8173,6 +8173,20 @@ function renderProjects(mc) {
         // ============================================================
         // 任务分配（完整）
         // ============================================================
+        // 【v22.66/A】任务分配表格日期格：排程日 + 已完成时追加「· 完成 MM/DD」（绿色小字）。
+        // 只展示，不改变完成任务的数据源，也不影响日历/周报口径。
+        function wbTaskCellDate(t) {
+            const base = (t.startDate || t.endDate)
+                ? ((t.startDate||'') + ' ~ ' + (t.endDate||t.dueDate||''))
+                : (t.dueDate || '');
+            let html = esc(base);
+            const cd = String(t.completedDate || '').slice(0, 10);
+            if (t.completed && cd) {
+                const mmdd = cd.slice(5).replace('-', '/');
+                html += '<div style="color:#10b981;font-size:11px;margin-top:2px;">· 完成 ' + esc(mmdd) + '</div>';
+            }
+            return html;
+        }
         function renderTasks(mc) {
             // 保存外层(mainContent)与任务网格滚动位置（修复：滚动选择项目卡片/节点后返回顶部）
             const _mainTop = mc ? mc.scrollTop : 0;
@@ -8325,7 +8339,7 @@ function renderProjects(mc) {
                         <tbody>${[...appData.tasks].sort((a,b)=>{ if(a.completed!==b.completed) return a.completed?1:-1; const ta=a.startDate||a.dueDate||''; const tb=b.startDate||b.dueDate||''; return String(ta).localeCompare(String(tb)); }).map(t => {
                           const p = t.projectId ? appData.projects.find(pr=>pr.id===t.projectId) : null;
                           const pct = p ? getProgressPercent(p.nodes) : 0;
-                          return `<tr><td>${esc(t.title)}</td><td>${p ? esc(p.company)+'-'+esc(getTplName(p.templateId)) : '-'}</td><td><div class="progress-bar"><div class="progress-fill ${progressClass(pct)}" style="width:${pct}%;"></div></div></td><td>${t.weekLabel||t.monthLabel||'-'}</td><td>${(t.startDate||t.endDate) ? `${t.startDate||''} ~ ${t.endDate||t.dueDate||''}` : (t.dueDate||'')}</td><td>${t.completed?'<span style="color:#10b981;">✅完成</span>':'<span style="color:#94a3b8;">⏳待办</span>'}</td><td><button class="btn btn-xs" onclick="editTaskTime('${t.id}')" title="编辑任务时间">📅</button><button class="btn btn-xs" onclick="editTask('${t.id}')">✎</button><button class="btn btn-xs btn-ghost" onclick="deleteTask('${t.id}')">✕</button></td></tr>`;
+                          return `<tr><td>${esc(t.title)}</td><td>${p ? esc(p.company)+'-'+esc(getTplName(p.templateId)) : '-'}</td><td><div class="progress-bar"><div class="progress-fill ${progressClass(pct)}" style="width:${pct}%;"></div></div></td><td>${t.weekLabel||t.monthLabel||'-'}</td><td>${wbTaskCellDate(t)}</td><td>${t.completed?'<span style="color:#10b981;">✅完成</span>':'<span style="color:#94a3b8;">⏳待办</span>'}</td><td><button class="btn btn-xs" onclick="editTaskTime('${t.id}')" title="编辑任务时间">📅</button><button class="btn btn-xs" onclick="editTask('${t.id}')">✎</button><button class="btn btn-xs btn-ghost" onclick="deleteTask('${t.id}')">✕</button></td></tr>`;
                         }).join('')}</tbody>
                       </table>
                     </div>
@@ -11266,7 +11280,9 @@ function renderSettlement(mc) {
                     const cd = String(t.completedDate || t.startDate || t.planDate || t.dueDate || '').slice(0, 10);
                     if (!cd || cd !== ds) return;
                     // 休假日/周末当天不画完成条
-                    if (typeof wbSlotAvailable === 'function' && !wbSlotAvailable(ds, 'full')) return;
+                    // 【v22.66/P0-fix】wbIsWorkday 内部用 d.getFullYear()，必须传 Date 而非日期字符串；
+                    //  v22.65 传 ds 字符串触发 TypeError 被 catch 吞掉→所有完成条不画。
+                    if (typeof wbSlotAvailable === 'function' && !wbSlotAvailable(parseLocal(ds), 'full')) return;
                     // ② 兜底：同标题同日期已在排程里 → 同样不重复画
                     if (inPlanTitleDate[String(t.title || '') + '@' + ds]) return;
                     out.push(t);
