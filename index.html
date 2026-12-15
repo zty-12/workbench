@@ -85,7 +85,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.63">
+    <meta name="app-version" content="22.64">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -7065,6 +7065,19 @@ function toggleTask(tid, chk) {
             markModified(p);
             saveData(true);
             syncSettlementsWithProjects();
+            // 【v22.64/C1】勾选节点任务完成 → 自动带出紧邻的下一未完成节点。
+            //   根因：完成走 toggleTask，而 autoAdvanceNextNode 只在 cycleNode 里被调，
+            //   所以从总表/待办勾完成节点时不会带出下一节点；此处与开关对齐 cycleNode。
+            if (chk && isAutoNextNodeEnabled()) {
+                const p2 = appData.projects.find(pr => pr.id === t.projectId);
+                if (p2 && p2.nodes) {
+                    const nxt = t.nodeIndex + 1;
+                    if (nxt < p2.nodes.length && p2.nodes[nxt]
+                        && p2.nodes[nxt].status === 'pending') {
+                        autoAdvanceNextNode(p2, t.nodeIndex);
+                    }
+                }
+            }
         }
     } else {
         saveData(true);
