@@ -85,7 +85,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.67">
+    <meta name="app-version" content="22.68">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -1905,8 +1905,9 @@ function wbTimerRollover() {
         console.log('[v22.65] 计时跨天自动收尾:', a.taskId, '截于', cut);
     }
 }
-function wbStartTimer(tid) {
+function wbStartTimer(tid, kind) {
     // 开始/切换到某任务：先收尾当前 active（短切换宽限），再开新段
+    // 【v22.68】kind='rework' 时给该段打返工标记（已完成任务再计时走这里）
     const now = new Date().toISOString();
     const a = WB_TIMER.active;
     if (a && a.taskId === String(tid)) return;  // 已在计时，忽略
@@ -1915,10 +1916,21 @@ function wbStartTimer(tid) {
         wbTimerCloseActive(now);
     }
     const rec = _timerRec(tid);
-    rec.runs.push({ s: now });
+    const run = { s: now };
+    if (kind === 'rework') run.kind = 'rework';
+    rec.runs.push(run);
     WB_TIMER.active = { taskId: String(tid), startedAt: now };
     saveTimers();
-    if (typeof showToast === 'function') showToast('▶ 已开始计时');
+    if (typeof showToast === 'function') showToast(kind === 'rework' ? '🔁 已开始返工计时' : '▶ 已开始计时');
+}
+// 【v22.68】某任务的返工净专注分钟（只累计 kind='rework' 的闭合段）
+function wbReworkMin(tid) {
+    const rec = (WB_TIMER.tasks || {})[String(tid)] || {};
+    return (rec.runs || []).reduce(function(acc, r) {
+        if (!r || r.kind !== 'rework' || !r.s || !r.e) return acc;
+        const ms = new Date(r.e) - new Date(r.s);
+        return acc + (ms > 0 ? ms / 60000 : 0);
+    }, 0);
 }
 function wbPauseTimer(tid) {
     const a = WB_TIMER.active;
@@ -7186,12 +7198,14 @@ function deletePlansForTask(tid) {
                 + '<div style="font-size:11px;color:#94a3b8;margin-top:4px;">留空表示清除完成日期（不影响完成状态；取消完成请用待办里的勾选）</div></div>'
                 // 【v22.65/A】净专注时长（只读）+ 计时控制（仅未完成）
                 + '<div style="margin-bottom:14px;padding:10px 12px;background:#f8fafc;border-radius:8px;">'
+                // 【v22.68】已完成任务也可计时（返工）；净专注分首轮/返工展示
                 + '<div style="font-size:12px;color:#64748b;margin-bottom:6px;">净专注时长：<b id="ettActual" style="color:#0f172a;">' + wbFmtMin(Number(t.actualMin || 0)) + '</b>'
+                + (t.completed && wbReworkMin(t.id) > 0 ? '<span style="font-size:11px;color:#b45309;margin-left:8px;">（含返工 ' + wbFmtMin(wbReworkMin(t.id)) + '）</span>' : '')
                 + '<span id="ettLive" style="font-size:11px;color:#16a34a;margin-left:8px;"></span></div>'
-                + (t.completed ? '' : '<div style="display:flex;gap:8px;">'
-                    + '<button type="button" class="btn btn-ghost" id="ettStartBtn">▶ 开始/切换</button>'
-                    + '<button type="button" class="btn btn-ghost" id="ettPauseBtn">⏸ 暂停</button>'
-                    + '<button type="button" class="btn btn-ghost" id="ettResumeBtn">▶ 继续</button></div>')
+                + '<div style="display:flex;gap:8px;">'
+                + '<button type="button" class="btn btn-ghost" id="ettStartBtn">' + (t.completed ? '🔁 返工计时' : '▶ 开始/切换') + '</button>'
+                + '<button type="button" class="btn btn-ghost" id="ettPauseBtn">⏸ 暂停</button>'
+                + '<button type="button" class="btn btn-ghost" id="ettResumeBtn">▶ 继续</button></div>'
                 + '</div>'
                 + '<div class="confirm-actions"><button class="btn btn-ghost" id="ettCancelBtn">取消</button>'
                 + '<button class="btn btn-primary" id="ettOkBtn">保存</button></div></div>';
@@ -7208,7 +7222,7 @@ function deletePlansForTask(tid) {
                     var av = overlay.querySelector('#ettActual');
                     if (av) av.textContent = wbFmtMin(base + (act ? wbActiveElapsedMin() : 0));
                 }
-                if (sb) sb.addEventListener('click', function(){ wbStartTimer(t.id); refreshBtns(); });
+                if (sb) sb.addEventListener('click', function(){ wbStartTimer(t.id, t.completed ? 'rework' : undefined); refreshBtns(); });
                 if (pb) pb.addEventListener('click', function(){ wbPauseTimer(t.id); refreshBtns(); });
                 if (rb) rb.addEventListener('click', function(){ wbResumeTimer(t.id); refreshBtns(); });
                 refreshBtns();
@@ -13329,9 +13343,9 @@ function fivePartWeeklyData() {
                 const _t = all.filter(function(t) {
                     return String(t.projectId) === String(p.id) && Number(t.nodeIndex) === Number(idx);
                 })[0];
-                cd = _t ? (String(_t.completedDate || '').slice(0, 10) ||
-                           String(_t.dueDate || _t.endDate || '').slice(0, 10)) : '';
-                if (!cd) cd = String(p.doneDate || '').slice(0, 10);
+                // 【v22.68】只认关联任务的真实完成日；不再用 dueDate/endDate 或项目 doneDate 兜底，
+                //   否则项目只要本周整体完成，其所有历史节点都会被算作"本周完成"。
+                cd = _t ? String(_t.completedDate || '').slice(0, 10) : '';
             }
             if (!cd || cd < ws || cd > we) return;
             // 若该节点已有关联 task 且任务已完成（已在 doneTasks 里），跳过避免重复
@@ -13402,20 +13416,21 @@ function generateReportContent(type, fieldName) {
         const _d = fivePartWeeklyData();
         const d = _d.doneTasks || [];
         const nodes = _d.doneNodes || [];
-        const lines = d.map(function(t) { return '• ' + t.title; });
+        // 【v22.68】顶格短横线，避免 '• ' 在部分字体渲染成方框 + 视觉缩进
+        const lines = d.map(function(t) { return '- ' + t.title; });
         // 【v22.51】补本周完成的节点/整项目，带该项目完成进度
         nodes.forEach(function(n) {
-            lines.push('• ' + n.title + '（' + n.project + ' 完成进度 ' + n.pct + '%）');
+            lines.push('- ' + n.title + '（' + n.project + ' 完成进度 ' + n.pct + '%）');
         });
         return lines.length ? lines.join('\n') : '本周暂无完成任务。';
     }
     if (field.includes('关键') && field.includes('进展')) {
         const d = fivePartWeeklyData().doneTasks.slice(0, 5);
-        return d.length ? d.map(function(t) { return '• ' + t.title + ' 已完成'; }).join('\n') : '本周暂无关键进展。';
+        return d.length ? d.map(function(t) { return '- ' + t.title + ' 已完成'; }).join('\n') : '本周暂无关键进展。';
     }
     if (field.includes('未完成') && (field.includes('原因') || field.includes('问题'))) {
         const p = fivePartWeeklyData().pending.slice(0, 8);
-        return p.length ? p.map(function(t) { return '• ' + t.title + (t.reason ? '（' + t.reason + '）' : '（原因待补）'); }).join('\n') : '暂无未完成任务。';
+        return p.length ? p.map(function(t) { return '- ' + t.title + (t.reason ? '（' + t.reason + '）' : '（原因待补）'); }).join('\n') : '暂无未完成任务。';
     }
     if (field.includes('下周') && (field.includes('三件事') || field.includes('重点') || field.includes('件事'))) {
         const p = fivePartWeeklyData().pending.slice(0, 3);
