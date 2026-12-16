@@ -1,5 +1,5 @@
 // sw.js - 离线缓存（导航请求始终走网络取最新，跨域 API 请求一律走网络不缓存，配合 index.html 版本探测自动刷新）
-const CACHE_NAME = 'workbench-v103';
+const CACHE_NAME = 'workbench-v104';
 const urlsToCache = [
   '.',
   'manifest.json',
@@ -34,6 +34,11 @@ self.addEventListener('fetch', event => {
   // 【v21.62 修复】跨域请求（如 Supabase REST API）一律直连网络、绝不缓存。
   // 旧版会把 Supabase 查询结果写进 Cache API，导致普通打开时 SW 直接回放旧数据，
   // 只有 Ctrl+Shift+R 绕过 SW 才能拿到最新数据（“强制刷新后数据才对”的根因）。
+  // 【v22.69】version.json 是版本探测文件，必须每次回源取最新，绝不缓存
+  if (isSameOrigin && url.pathname.endsWith('version.json')) {
+    event.respondWith(fetch(req, { cache: 'no-store' }));
+    return;
+  }
   if (!isSameOrigin) {
     event.respondWith(fetch(req, { cache: 'no-store' }));
     return;
