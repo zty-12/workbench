@@ -85,7 +85,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.68">
+    <meta name="app-version" content="22.69">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -1346,6 +1346,31 @@ tr.settlement-default { border-left:4px solid #adb5bd; }
     </style>
 </head>
 <body data-page-node-id="seFuZukgk6EvwcKKYn0fTs">
+<!-- 【v22.69】首屏加载提示：强刷时需重下 1MB 主文件，此遮罩让用户立即看到反馈而非纯白屏。
+     纯内联样式/CSS 动画，不依赖主脚本；load 完成由 wbBootHide() 淡出，另有 6s 兜底定时器。 -->
+<div id="wbBootSplash" style="position:fixed;inset:0;z-index:2147483000;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;background:#f4f7fb;color:#1a3a5c;font-family:-apple-system,BlinkMacSystemFont,'Microsoft YaHei',sans-serif;transition:opacity .35s ease;">
+  <div style="width:46px;height:46px;border:4px solid #d8e2f0;border-top-color:#2563eb;border-radius:50%;animation:wbSpin .9s linear infinite;"></div>
+  <div style="font-size:15px;font-weight:600;letter-spacing:.5px;">正在加载工作台…</div>
+  <div style="font-size:12px;color:#7b8aa0;">首次打开或强制刷新需下载完整页面，请稍候</div>
+</div>
+<style>
+@keyframes wbSpin { to { transform: rotate(360deg); } }
+#wbBootSplash.wb-hide { opacity: 0; pointer-events: none; }
+</style>
+<script>
+(function () {
+  function hide() {
+    var s = document.getElementById('wbBootSplash');
+    if (!s || s.dataset.done) return;
+    s.dataset.done = '1';
+    s.classList.add('wb-hide');
+    setTimeout(function () { if (s.parentNode) s.parentNode.removeChild(s); }, 400);
+  }
+  window.wbBootHide = hide;
+  // 兜底：即使 load 事件因异常未触发，6 秒后也移除遮罩，绝不遮挡页面
+  setTimeout(hide, 6000);
+})();
+</script>
 
     <!-- ============================================================
          【v21.41】应用内口令门：进站锁定层
@@ -15326,7 +15351,10 @@ grant insert, select, delete on public.snapshots to anon;</pre>
         window.addEventListener('load', function() {
             initSupabase();
             gateEvaluate().catch(e => console.error('⚠️ 口令门初始化失败:', e));
-            loadData().then(() => { navigateTo('home'); });
+            loadData().then(() => {
+                navigateTo('home');
+                try { window.wbBootHide && window.wbBootHide(); } catch (e) {}
+            });
         });
 
         // 挂载全局函数
@@ -15446,20 +15474,21 @@ function toggleFreeze(page) {
           var cur = document.querySelector('meta[name="app-version"]');
           if (!cur) return;
           var curV = cur.getAttribute('content');
+          // 【v22.69】强制刷新 / 哨兵重试拿到的必定是最新版，跳过探测，省一次请求
+          try {
+            var navType = (performance.getEntriesByType('navigation')[0] || {}).type || '';
+            if (navType === 'reload' || location.search.indexOf('_wb_retry') >= 0) return;
+          } catch (e) {}
           // 【v21.57 修复】会话护栏：同一版本最多自动刷新一次，防止解析异常导致死循环
           var _guardKey = 'wb_auto_reloaded_' + curV;
           try { if (sessionStorage.getItem(_guardKey)) return; } catch (e) {}
+          // 【v22.69】探测改拉极小的 version.json（约 30B），不再每次拉整份 index.html（1MB+）
           var base = location.pathname.replace(/index\.html$/, '');
-          var url = base + 'index.html?_=' + Date.now();
+          var url = base + 'version.json?_=' + Date.now();
           fetch(url, { cache: 'no-store' })
-            .then(function (r) { return r.text(); })
-            .then(function (txt) {
-              var onlineV = null;
-              try {
-                var doc = new DOMParser().parseFromString(txt, 'text/html');
-                var m = doc.querySelector('meta[name="app-version"]');
-                if (m) onlineV = m.getAttribute('content');
-              } catch (e) {}
+            .then(function (r) { return r.json(); })
+            .then(function (j) {
+              var onlineV = j && j.v ? String(j.v) : null;
               if (onlineV && onlineV !== curV) {
                 console.log('🔄 检测到新版本 (' + curV + ' → ' + onlineV + ')，自动刷新');
                 try { sessionStorage.setItem(_guardKey, '1'); } catch (e) {}
