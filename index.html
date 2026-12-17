@@ -1,47 +1,87 @@
 <!DOCTYPE html>
-<!-- 【v22.49 断流自愈】完整性哨兵（置于文档最前，先于任何其它资源）
-     背景：GitHub Pages（Fastly 节点）会在传输途中随机掐断响应体，
-     实测同一 URL 取回长度在 15KB~965KB 间跳变，Content-Length 却始终是 986344。
-     后果：浏览器拿到半截 HTML → 解析中断 → 白屏/报错 →「网页打不开」。
-     判据：截断必发生在文件末尾，末尾标记未到达即判定断流。
-     动作：自动带随机参数重新拉取（最多自动重试 3 次、递增退避；仍不完整则停手并提示）→ 用户几乎无感自愈。
-     约束：哨兵必须极短、不依赖外部资源，否则它自己也会被截断；
-           END_MARK 必须动态拼接，避免脚本源码字面量污染 outerHTML 检测。 -->
+<!-- 【v22.74 断流根治】完整性哨兵 + Range 自愈（置于文档最前，先于任何其它资源）
+     根因：GitHub Pages/Fastly 对 1MB 完整响应随机截断（取回 15KB~965KB 跳变，
+           Content-Length 却正常）。旧的"整文件重下重试"多次仍命中截断 → 白屏。
+     根治：检测到截断后，用 64KB Range 分段拉取（每段校验长度、失败重试），
+           按字节序拼接再一次性 UTF-8 解码，校验末尾标记完整才 document.write 重写。
+     约束：END_MARK 必须动态拼接，避免脚本源码字面量污染 outerHTML 检测。
+           SW 层是第二道保险（同样走 Range 拼接），两者互补。 -->
 <script>
 (function () {
   var END_MARK = '<!--' + 'WB-END-OF-FILE' + '-->';
   var MAX_RETRY = 4;
   var KEY = 'wb_trunc_retry';
-  function bump() {
-    try {
-      var n = parseInt(sessionStorage.getItem(KEY) || '0', 10) || 0;
-      if (n < MAX_RETRY) { n++; sessionStorage.setItem(KEY, String(n)); }
-      return n;
-    } catch (e) { return 0; }
+  var CHUNK = 65536;
+  function bump(){
+    try{ var n=parseInt(sessionStorage.getItem(KEY)||'0',10)||0; if(n<MAX_RETRY){n++;sessionStorage.setItem(KEY,String(n));} return n; }catch(e){return 0;}
   }
-  function onComplete() {
-    var html = document.documentElement.outerHTML;
-    if (html.indexOf(END_MARK) >= 0) {
-      try { sessionStorage.removeItem(KEY); } catch (e) {}
-      return;
-    }
-    var n = bump();
-    if (n >= MAX_RETRY) {
-      try { sessionStorage.removeItem(KEY); } catch (e) {}
-      console.error('[v22.49] page truncated ' + n + ' times, giving up. Please check network and refresh manually.');
-      return;
-    }
-    var delay = 400 * n;
-    console.warn('[v22.49] truncated page detected (try ' + n + '), reload in ' + delay + 'ms');
-    setTimeout(function () {
-      location.replace(location.pathname + '?_wb_retry=' + Date.now());
-    }, delay);
+  function reset(){ try{sessionStorage.removeItem(KEY);}catch(e){} }
+  function isComplete(txt){ return txt.indexOf(END_MARK)!==-1; }
+
+  function fetchSeg(base,s,e,retries){
+    var expect=e-s+1;
+    return new Promise(function(resolve,reject){
+      var a=0;
+      (function attempt(){
+        fetch(base,{headers:{Range:'bytes='+s+'-'+e},cache:'no-store'})
+        .then(function(r){ if(r.status!==206 && !r.ok) throw new Error('status '+r.status); return r.arrayBuffer(); })
+        .then(function(buf){
+          var u=new Uint8Array(buf);
+          if(u.byteLength===expect) return resolve(u);
+          throw new Error('short '+u.byteLength);
+        })
+        .catch(function(err){ if(a<retries){ a++; setTimeout(attempt,120*a); } else reject(err); });
+      })();
+    });
   }
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', function () { setTimeout(onComplete, 60); });
-  } else {
-    setTimeout(onComplete, 60);
+
+  function fetchFullHtml(done){
+    var base=location.origin+location.pathname, tries=0;
+    (function getLen(){
+      fetch(base,{method:'HEAD',cache:'no-store'})
+      .then(function(h){ return parseInt(h.headers.get('content-length')||'0',10); })
+      .then(function(total){
+        if(!total||total<10000) throw new Error('no len');
+        var ranges=[]; for(var s=0;s<total;s+=CHUNK) ranges.push([s,Math.min(s+CHUNK-1,total-1)]);
+        var out=new Array(ranges.length), i=0;
+        (function nextBatch(){
+          if(i>=ranges.length){
+            var len=0; out.forEach(function(b){ if(b) len+=b.byteLength; });
+            var all=new Uint8Array(len), off=0;
+            out.forEach(function(b){ if(b){ all.set(b,off); off+=b.byteLength; } });
+            var txt=new TextDecoder('utf-8').decode(all);
+            if(!isComplete(txt)) throw new Error('assembled incomplete');
+            return done(txt);
+          }
+          var batch=ranges.slice(i,i+4);
+          Promise.all(batch.map(function(g){ return fetchSeg(base,g[0],g[1],4); }))
+          .then(function(bufs){ for(var j=0;j<batch.length;j++) out[i+j]=bufs[j]; i+=4; nextBatch(); })
+          .catch(function(err){ throw err; });
+        })();
+      })
+      .catch(function(err){ if(tries<3){ tries++; setTimeout(getLen,150*tries); } else done(null); });
+    })();
   }
+
+  function rewrite(txt){
+    reset();
+    try{ document.open(); document.write(txt); document.close(); }
+    catch(e){ location.replace(location.pathname+'?_wb_retry='+Date.now()); }
+  }
+
+  function onComplete(){
+    var html=document.documentElement.outerHTML;
+    if(isComplete(html)){ reset(); return; }
+    var n=bump();
+    if(n>=MAX_RETRY){ reset(); console.error('[wb-v74] truncated, giving up'); return; }
+    console.warn('[wb-v74] truncated detected, Range self-heal try '+n);
+    fetchFullHtml(function(txt){
+      if(txt) rewrite(txt);
+      else setTimeout(function(){ location.replace(location.pathname+'?_wb_retry='+Date.now()); }, 400*n);
+    });
+  }
+  if(document.readyState==='loading') document.addEventListener('DOMContentLoaded',function(){ setTimeout(onComplete,60); });
+  else setTimeout(onComplete,60);
 })();
 </script>
 <html lang="zh-CN" data-page-node-id="PhqhUO4Ud94VkHLhTTDtKV">
@@ -85,7 +125,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.73">
+    <meta name="app-version" content="22.74">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
