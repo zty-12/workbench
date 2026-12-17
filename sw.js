@@ -1,102 +1,120 @@
-// sw.js - 离线缓存（导航请求始终走网络取最新，跨域 API 请求一律走网络不缓存，配合 index.html 版本探测自动刷新）
-const CACHE_NAME = 'workbench-v108';
-const urlsToCache = [
-  '.',
-  'manifest.json',
-  // index.html 不预缓存为离线兜底之外的副本；导航始终走网络 no-store 保证最新
-];
+// sw.js - v109 断流根治：导航请求用 64KB Range 分段拉取拼接，绕开 CDN 对大响应的随机截断。
+// 双层保险：SW 层（本文件）+ 页面首屏哨兵，都做完整性校验与 Range 自愈。
+const CACHE_NAME = 'workbench-v109';
+const urlsToCache = ['manifest.json'];  // 不再缓存首页，避免缓存到截断副本
+const END_MARK = '<!--' + 'WB-END-OF-FILE' + '-->';
+const CHUNK = 65536;
 
 self.addEventListener('install', event => {
   event.waitUntil(
     caches.open(CACHE_NAME)
-      .then(cache => cache.addAll(urlsToCache))
+      .then(cache => cache.addAll(urlsToCache).catch(() => {}))
       .then(() => self.skipWaiting())
   );
 });
 
 self.addEventListener('activate', event => {
   event.waitUntil(
-    caches.keys().then(keys => {
-      return Promise.all(
-        // 【v21.62】删除旧缓存（v46 及以前），它们里面可能存着过期的 Supabase API 响应
-        keys.filter(key => key !== CACHE_NAME).map(key => caches.delete(key))
-      );
-    }).then(() => self.clients.claim())
+    caches.keys().then(keys =>
+      Promise.all(keys.filter(k => k !== CACHE_NAME).map(k => caches.delete(k)))
+    ).then(() => self.clients.claim())
   );
 });
 
-self.addEventListener('fetch', event => {
-  const req = event.request;
-  if (req.method !== 'GET') return;
-  const url = new URL(req.url);
-  const isSameOrigin = url.origin === self.location.origin;
+function isComplete(t){ return t.indexOf(END_MARK) !== -1; }
 
-  // 【v21.62 修复】跨域请求（如 Supabase REST API）一律直连网络、绝不缓存。
-  // 旧版会把 Supabase 查询结果写进 Cache API，导致普通打开时 SW 直接回放旧数据，
-  // 只有 Ctrl+Shift+R 绕过 SW 才能拿到最新数据（“强制刷新后数据才对”的根因）。
-  // 【v22.69】version.json 是版本探测文件，必须每次回源取最新，绝不缓存
-  if (isSameOrigin && url.pathname.endsWith('version.json')) {
-    event.respondWith(fetch(req, { cache: 'no-store' }));
-    return;
-  }
-  if (!isSameOrigin) {
-    event.respondWith(fetch(req, { cache: 'no-store' }));
-    return;
-  }
+function fetchSeg(base,s,e,retries){
+  const expect=e-s+1;
+  return new Promise((resolve,reject)=>{
+    let a=0;
+    (function attempt(){
+      fetch(base,{headers:{Range:'bytes='+s+'-'+e},cache:'no-store'})
+      .then(r=>{ if(r.status!==206 && !r.ok) throw new Error('status '+r.status); return r.arrayBuffer(); })
+      .then(buf=>{ const u=new Uint8Array(buf); if(u.byteLength===expect) return resolve(u); throw new Error('short '+u.byteLength); })
+      .catch(err=>{ if(a<retries){ a++; setTimeout(attempt,120*a); } else reject(err); });
+    })();
+  });
+}
 
-  // 导航请求（打开页面 / index.html / 带 _= 探测参数的请求）：始终向网络取最新，绝不返回旧缓存副本
-  // 【v22.49 断流自愈】GitHub Pages（Fastly 节点）会在传输途中随机掐断响应体
-  // （同一 URL 取回长度 15KB~965KB 跳变、Content-Length 正常），浏览器会拿到半截 HTML → 白屏。
-  // 这里做三层防护：
-  //   ① 网络层重试：fetch 直接失败时重试最多 2 次（递增延迟）；
-  //   ② 完整性校验：HTML 末尾若没有 <!--WB-END-OF-FILE--> 标记 → 判定被截断，立即重试；
-  //      只有确认完整的响应才返回给页面（页面内哨兵是第二道保险，两道互补）；
-  //   ③ 重试耗尽才回退旧缓存副本（有总比白屏强，同时 console 报警）。
-  const isNav = req.mode === 'navigate' || url.pathname.endsWith('/') || url.pathname.endsWith('index.html');
-  if (isNav) {
-    const END_MARK = '<!--' + 'WB-END-OF-FILE' + '-->';
-    const navRetry = (attempt) => {
-      return fetch(req, { cache: 'no-store' })
-        .then(res => {
-          if (!res.ok) return res;   // 4xx/5xx 不是截断，直接交给上层处理
-          return res.clone().text().then(txt => {
-            if (txt.indexOf(END_MARK) === -1) {
-              // 标记没到达 = 响应被截断 → 重试
-              if (attempt < 2) {
-                console.warn('[sw-v85] 导航响应疑似被截断（缺末尾标记），重试 ' + (attempt + 1) + '/2');
-                return new Promise(r => setTimeout(r, 300 * (attempt + 1)))
-                  .then(() => navRetry(attempt + 1));
-              }
-              console.error('[sw-v85] 导航响应重试耗尽仍不完整，返回该响应（页面哨兵会再兜底）');
-              return res;
-            }
-            return res;   // 完整响应
-          });
-        })
-        .catch(err => {
-          if (attempt < 2) {
-            console.warn('[sw-v85] 导航 fetch 失败，重试 ' + (attempt + 1) + '/2:', err && err.message);
-            return new Promise(r => setTimeout(r, 300 * (attempt + 1)))
-              .then(() => navRetry(attempt + 1));
-          }
-          throw err;
-        });
-    };
-    event.respondWith(
-      navRetry(0)
-        .catch(() => caches.match(req))
-        .catch(() => caches.match('.'))
-    );
-    return;
+async function contentLength(base){
+  for(let a=0;a<4;a++){
+    try{
+      const h=await fetch(base,{method:'HEAD',cache:'no-store'});
+      const cl=parseInt(h.headers.get('content-length')||'0',10);
+      if(cl>10000) return cl;
+    }catch(e){}
+    await new Promise(r=>setTimeout(r,120*(a+1)));
   }
+  return 0;
+}
 
-  // 同域静态资源（vendor/ 等）：缓存优先，未命中再走网络并写入缓存
-  event.respondWith(
-    caches.match(req)
-      .then(response => response || fetch(req, { cache: 'no-store' }).then(res => {
-        const copy = res.clone();
-        caches.open(CACHE_NAME).then(cache => cache.put(req, copy)).catch(() => {});
-        return res;
-      }).catch(() => response))
+async function fetchFullHtml(url){
+  const base=url.origin+url.pathname;
+  const total=await contentLength(base);
+  if(!total) throw new Error('no content-length');
+  const ranges=[]; for(let s=0;s<total;s+=CHUNK) ranges.push([s,Math.min(s+CHUNK-1,total-1)]);
+  const out=new Array(ranges.length);
+  for(let i=0;i<ranges.length;i+=4){
+    const grp=ranges.slice(i,i+4);
+    const bufs=await Promise.all(grp.map(g=>fetchSeg(base,g[0],g[1],4)));
+    for(let j=0;j<grp.length;j++) out[i+j]=bufs[j];
+  }
+  let len=0; out.forEach(b=>len+=b.byteLength);
+  const all=new Uint8Array(len); let off=0;
+  out.forEach(b=>{ all.set(b,off); off+=b.byteLength; });
+  const txt=new TextDecoder('utf-8').decode(all);
+  if(!isComplete(txt)) throw new Error('assembled incomplete');
+  return txt;
+}
+
+function fallbackPage(){
+  return new Response(
+    '<!doctype html><meta charset="utf-8"><title>加载失败</title>'+
+    '<div style="font:16px/1.7 sans-serif;max-width:560px;margin:80px auto;color:#1a3a5c">'+
+    '<h2>页面加载不完整</h2><p>网络传输被中断，请点击下方按钮重试。</p>'+
+    '<button onclick="location.reload()" style="padding:10px 20px;font-size:16px;cursor:pointer">重新加载</button></div>',
+    {status:200, headers:{'Content-Type':'text/html; charset=utf-8'}}
   );
+}
+
+self.addEventListener('fetch', event => {
+  const req=event.request;
+  if(req.method!=='GET') return;
+  const url=new URL(req.url);
+  const isSameOrigin=url.origin===self.location.origin;
+
+  if(isSameOrigin && url.pathname.endsWith('version.json')){
+    event.respondWith(fetch(req,{cache:'no-store'})); return;
+  }
+  if(!isSameOrigin){
+    event.respondWith(fetch(req,{cache:'no-store'})); return;
+  }
+
+  const isNav=req.mode==='navigate' || url.pathname.endsWith('/') || url.pathname.endsWith('index.html');
+  if(isNav){
+    event.respondWith((async()=>{
+      // 先正常取一次：完整则零额外开销
+      try{
+        const res=await fetch(req,{cache:'no-store'});
+        if(res.ok){ const t=await res.clone().text(); if(isComplete(t)) return res; }
+      }catch(e){}
+      // 被截断 → Range 分段拼接
+      try{
+        const full=await fetchFullHtml(url);
+        return new Response(full,{status:200,headers:{'Content-Type':'text/html; charset=utf-8'}});
+      }catch(err){
+        console.error('[sw-v109] Range assemble failed:',err);
+        try{
+          const cache=await caches.open(CACHE_NAME);
+          const c=await cache.match(url)||await cache.match('./');
+          if(c){ const t=await c.clone().text(); if(isComplete(t)) return c; }
+        }catch(e2){}
+        return fallbackPage();
+      }
+    })());
+    return;
+  }
+
+  // 其它同源静态资源：网络优先，失败回缓存
+  event.respondWith(fetch(req,{cache:'no-store'}).catch(()=>caches.match(req)));
 });
