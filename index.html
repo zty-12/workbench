@@ -85,7 +85,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.71">
+    <meta name="app-version" content="22.73">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -11433,6 +11433,11 @@ function renderSettlement(mc) {
                     const sd = t.startDate || t.planDate || t.dueDate || '';
                     if (!sd) return;
                     if (sd.slice(0, 10) > ds) return;
+                    // 【v22.72】单日任务（endDate==startDate，用户只排了一天）不跨天自动填充：
+                    //   只在开始日当天参与自动排程，之后的日期不再出现。
+                    //   多日长期任务（无 endDate 或 endDate>startDate）保持原行为不受影响。
+                    const _ed = t.endDate || '';
+                    if (_ed && _ed.slice(0, 10) === sd.slice(0, 10) && ds > sd.slice(0, 10)) return;
                     // v22.18：删除 endDate 上限（原逻辑到 endDate 就停止 → 只排一天）
                     if (t.id && inPlan[String(t.id)]) return;
                     out.push(t);
@@ -12447,6 +12452,10 @@ function renderArchived(mc) {
             const s = appData.shelved[idx];
             const _oldId = s.projectData.id;
             const _newId = getNextId();
+            // 【v22.73】重启换 id 前把旧 id 记入墓碑：否则云端旧 id 行(status=shelved)不被删，
+            //   重启生成的新 id 与旧 id 两份并存 → 搁置/终止页出现重复、已终止项目仍在搁置显示。
+            if (!appData._deletedProjectIds) appData._deletedProjectIds = [];
+            if (appData._deletedProjectIds.indexOf(_oldId) === -1) appData._deletedProjectIds.push(_oldId);
             s.projectData.id = _newId;
             _restoreProjectTasks(s.projectData, _oldId, _newId);   // 【v21.26 / #26】挂回任务
             markModified(s.projectData);   // 【v21.59】恢复（从搁置移回主表）也属归属变更，需打时间戳
@@ -12464,6 +12473,9 @@ function renderArchived(mc) {
             const s = appData.terminated[idx];
             const _oldId = s.projectData.id;
             const _newId = getNextId();
+            // 【v22.73】重启换 id 前把旧 id 记入墓碑（防重复，同 restartS）
+            if (!appData._deletedProjectIds) appData._deletedProjectIds = [];
+            if (appData._deletedProjectIds.indexOf(_oldId) === -1) appData._deletedProjectIds.push(_oldId);
             s.projectData.id = _newId;
             _restoreProjectTasks(s.projectData, _oldId, _newId);   // 【v21.26 / #26】挂回任务
             markModified(s.projectData);   // 【v21.59】恢复（从终止移回主表）归属变更
@@ -12481,6 +12493,9 @@ function renderArchived(mc) {
             const a = appData.archived[idx];
             const _oldId = a.projectData.id;
             const _newId = getNextId();
+            // 【v22.73】恢复换 id 前把旧 id 记入墓碑（防重复，同 restartS）
+            if (!appData._deletedProjectIds) appData._deletedProjectIds = [];
+            if (appData._deletedProjectIds.indexOf(_oldId) === -1) appData._deletedProjectIds.push(_oldId);
             a.projectData.id = _newId;
             _restoreProjectTasks(a.projectData, _oldId, _newId);   // 【v21.26 / #26】挂回任务
             markModified(a.projectData);   // 【v21.59】恢复（从归档移回主表）归属变更
