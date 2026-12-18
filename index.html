@@ -5,7 +5,9 @@
      根治：检测到截断后，用 64KB Range 分段拉取（每段校验长度、失败重试），
            按字节序拼接再一次性 UTF-8 解码，校验末尾标记完整才 document.write 重写。
      约束：END_MARK 必须动态拼接，避免脚本源码字面量污染 outerHTML 检测。
-           SW 层是第二道保险（同样走 Range 拼接），两者互补。 -->
+           SW 层是第二道保险（同样走 Range 拼接），两者互补。
+     【v22.75 月视图完成日】补做任务完成日晚于排期结束日时，在完成日补画「✓已完成」标记条，
+     与周视图完成灰条一致；原排期条保留。 -->
 <script>
 (function () {
   var END_MARK = '<!--' + 'WB-END-OF-FILE' + '-->';
@@ -125,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.74">
+    <meta name="app-version" content="22.75">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -713,6 +715,8 @@ tr.settlement-default { border-left:4px solid #adb5bd; }
 
 .fc-calendar-container .fc-day-grid-event { font-size:13px !important; padding:4px 6px !important; margin:2px 3px !important; border-radius:6px; line-height:1.4; }
 .fc-calendar-container .fc-day-grid-event .fc-title { font-size:12px !important; }
+.fc-calendar-container .fc-event-done-extra { opacity:0.82 !important; border:1px dashed rgba(255,255,255,0.7) !important; }
+.fc-calendar-container .fc-event-done-extra .fc-title { font-style:italic !important; }
 .fc-calendar-container .fc-day-header { font-size:14px !important; padding:8px 0 !important; text-align:center !important; }
 .cal-toolbar { display:flex; flex-wrap:wrap; gap:8px; padding:8px 0 12px; border-bottom:1px solid var(--border); margin-bottom:10px; flex-shrink:0; align-items:center; }
 .cal-toolbar .view-group { display:flex; gap:2px; background:#f1f4f9; border-radius:30px; padding:2px; }
@@ -11818,6 +11822,27 @@ function renderSettlement(mc) {
                             completed: t.completed
                         });
                     });
+                    // 【v22.75】补做跨日完成：完成日晚于排期结束日时，在完成日补画一条「✓已完成」标记条。
+                    //   原排期条(10号)保留不动；仅在 completedDate > endDate 时补画，避免与「提前完成」截断逻辑重复。
+                    //   语义与周视图 _slotsDoneTasks 的完成当天灰条一致（乐亿达 12/10 排期、12/14 补做完成）。
+                    if (t.completed && t.completedDate) {
+                        const _cd = String(t.completedDate).slice(0, 10);
+                        const _doneAfter = _cd > endDate && _cd > startDate;
+                        if (_doneAfter && (typeof wbIsWorkday !== "function" || wbIsWorkday(parseLocal(_cd)))) {
+                            events.push({
+                                id: t.id + '#done',
+                                title: '✓ ' + icon + ' ' + t.title,
+                                start: _cd,
+                                end: moment(_cd).add(1, 'days').format('YYYY-MM-DD'),
+                                color: color,
+                                textColor: '#fff',
+                                className: 'fc-event-done fc-event-done-extra',
+                                allDay: true,
+                                projectId: t.projectId,
+                                completed: true
+                            });
+                        }
+                    }
                 });
                 callback(events);
             }
