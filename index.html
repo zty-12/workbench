@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.76">
+    <meta name="app-version" content="22.78">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -2283,7 +2283,12 @@ function markModified(rec) {
         appData._modAtPending[rec.id] = {
             completed: !!rec.completed,
             completedDate: rec.completedDate || null,
-            endDate: rec.endDate || null
+            endDate: rec.endDate || null,
+            // 【v22.77 / R11】补齐日期字段：原来只快照 completed/completedDate/endDate，
+            //   改 planDate/startDate/dueDate 后遇到拉取，云端旧值会把新日期回滚（X2）。
+            planDate: rec.planDate || null,
+            startDate: rec.startDate || null,
+            dueDate: rec.dueDate || null
         };
     }
 }
@@ -2498,7 +2503,11 @@ function capturePendingDoneEdits() {
     (appData.tasks || []).forEach(t => {
         if (t && t.id && hasFreshDoneEdit(t)) {
             m[t.id] = { completed: !!t.completed, completedDate: t.completedDate || null,
-                        endDate: t.endDate || null, _doneAt: t._doneAt };
+                        endDate: t.endDate || null, _doneAt: t._doneAt,
+                        // 【v22.77 / R11】同步补齐三个日期字段（X2）
+                        planDate: t.planDate || null,
+                        startDate: t.startDate || null,
+                        dueDate: t.dueDate || null };
         }
     });
     return m;
@@ -2511,6 +2520,11 @@ function restorePendingDoneEdits(m) {
         t.completedDate = m[t.id].completedDate;
         t.endDate = m[t.id].endDate;
         t._doneAt = m[t.id]._doneAt;
+        // 【v22.77 / R11】回填补齐的日期字段；用 undefined 判断，
+        //   旧快照没有这些键时保持云端值不变，避免把日期清空。
+        if (m[t.id].planDate !== undefined) t.planDate = m[t.id].planDate;
+        if (m[t.id].startDate !== undefined) t.startDate = m[t.id].startDate;
+        if (m[t.id].dueDate !== undefined) t.dueDate = m[t.id].dueDate;
     });
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(appData)); } catch (e) {}
 }
@@ -4123,6 +4137,47 @@ async function loadFromSupabase() {
         // tasks 表不会更新快照，因此快照里的 completed 可能滞后。这里把云端 tasks 表与本地做
         // 双向合并（以云端为权威：云端 true → 本地 true，云端 false → 本地 false），并补回云端有
         // 而本地缺失的任务行。无论上方"项目/任务合并"是否因异常被跳过，本函数都会让完成态正确显示。
+// 【v22.77 / R10】任务完成日的唯一判定（与桌面端 effective_done_date 同口径）。
+//   兜底顺序（决策 D1）：completedDate → dueDate/endDate → planDate/startDate。
+//   不使用 updated_at/updatedAt：那是"记录最后被写时间"，改标题就会污染完成日（X23/G5）。
+//   未完成的任务返回 ''（无完成日）。
+function effectiveDoneDate(t) {
+    if (!t) return '';
+    const s = x => String(x == null ? '' : x).slice(0, 10);
+    const cd = s(t.completedDate || t.completed_date);
+    if (cd) return cd;
+    if (!t.completed && !t.status_done) return '';
+    return s(t.dueDate || t.due_date || t.endDate || t.end_date ||
+             t.planDate || t.plan_date || t.startDate || t.start_date);
+}
+
+// 【v22.77 / R12】云端行 → 本地任务对象的统一映射。
+//   用途：reconcileTasksFromCloud 补回本地缺失的任务行时使用。
+//   字段与上传侧 mapTask 白名单对齐，并补上本地展示需要的派生字段，
+//   避免"补回的任务估时=0、排程永远排最少"（X10）与来源徽标无信息（R24）。
+function mapCloudTaskToLocal(ct) {
+    const c = ct || {};
+    return {
+        id: c.id,
+        projectId: c.project_id || null,
+        nodeIndex: (c.node_index === undefined || c.node_index === null) ? -1 : c.node_index,
+        title: c.title || '',
+        dueDate: c.due_date || null,
+        completed: !!c.completed,
+        weekLabel: c.week_label || '',
+        monthLabel: c.month_label || '',
+        planDate: c.plan_date || null,
+        startDate: c.start_date || c.plan_date || c.due_date || null,
+        endDate: c.end_date || c.due_date || null,
+        completedDate: c.completed_date || null,
+        // 以下为本地排程/展示派生字段，云端没有时给安全默认值
+        est_min: (c.est_min === undefined || c.est_min === null || c.est_min === '') ? 0 : Number(c.est_min) || 0,
+        score: (c.score === undefined || c.score === null || c.score === '') ? 0 : Number(c.score) || 0,
+        origin: c.origin || '',
+        _fromCloud: true
+    };
+}
+
         function reconcileTasksFromCloud(cloudTasks) {
             if (!appData.tasks) appData.tasks = [];
             if (!cloudTasks || !cloudTasks.length) return;
@@ -4162,17 +4217,13 @@ async function loadFromSupabase() {
             if (_dbgChanged > 0) console.log('🔧 reconcileTasks: 修正了 ' + _dbgChanged + ' 条任务的完成态（云端→本地）');
 
             // 2) 云端有而本地缺失的任务行补回（防止快照漏行导致网页完全看不到该任务）
+            // 【v22.77 / R12】统一走 mapCloudTaskToLocal，与上传侧 mapTask 白名单对齐：
+            //   原实现手写精简版只补 11 个字段，缺 est_min/score/origin 等 →
+            //   补回的任务估时=0，排程永远排最少（X10）；来源徽标无信息（R24）。
             const localIds = new Set(appData.tasks.map(t => t.id));
             cloudTasks.forEach(ct => {
                 if (!ct || !ct.id || localIds.has(ct.id)) return;
-                appData.tasks.push({
-                    id: ct.id, projectId: ct.project_id, nodeIndex: ct.node_index, title: ct.title,
-                    dueDate: ct.due_date || null, completed: ct.completed || false,
-                    weekLabel: ct.week_label || '', monthLabel: ct.month_label || '',
-                    planDate: ct.plan_date || null,
-                    startDate: ct.start_date || ct.plan_date || ct.due_date || null,
-                    endDate: ct.end_date || ct.due_date || null, completedDate: ct.completed_date || null
-                });
+                appData.tasks.push(mapCloudTaskToLocal(ct));
             });
 
             try { localStorage.setItem(STORAGE_KEY, JSON.stringify(appData)); } catch (e) {}
@@ -6858,6 +6909,32 @@ function renderHome(mc) {
             renderHome(document.getElementById('mainContent'));
         }
         // 按 assignFromSelection 的同一套规则生成节点任务；已有未完成任务则跳过（防重）
+        // 【v22.78 / R13】任务幂等键 —— 6 条产生路径统一用它做"是否已存在"的判定。
+        //   原来 4 套口径（nodeIndex / 无 / 标题+日期 / 仅 id）→ 同一件逻辑任务可建多条实体：
+        //   从分配页进一次、从收件箱再进一次，云端就多一条重复任务。
+        //   规则：节点任务（nodeIndex>=0）用 projectId+nodeIndex；
+        //         其余（附加任务 / 孤儿补建 / 收件箱转入）用规范化 title+dueDate。
+        //   做成可开关（默认关），便于回滚到旧口径。
+        function taskIdentityKey(t) {
+            if (!t) return '';
+            const pid = t.projectId != null ? String(t.projectId) : '';
+            const ni = (t.nodeIndex === undefined || t.nodeIndex === null) ? -1 : Number(t.nodeIndex);
+            if (pid && ni >= 0) return 'n:' + pid + '#' + ni;
+            const title = String(t.title || '').trim().toLowerCase().replace(/\s+/g, ' ');
+            const due = String(t.dueDate || t.due_date || t.planDate || t.plan_date || '').slice(0, 10);
+            return 't:' + title + '@' + due;
+        }
+        function isTaskIdempotentEnabled() {
+            try { return localStorage.getItem('wb_task_idem') !== '0'; } catch (e) { return true; }
+        }
+        // 已有同身份且未完成的任务 → 返回 true（调用方跳过新建）
+        function taskAlreadyExists(t) {
+            if (!isTaskIdempotentEnabled()) return false;
+            const k = taskIdentityKey(t);
+            if (!k) return false;
+            return (appData.tasks || []).some(x => x && !x.completed && taskIdentityKey(x) === k);
+        }
+
         function createNodeTask(p, idx, startDate, endDate, wl, ml) {
             const node = p.nodes && p.nodes[idx];
             if (!node || node.status === 'done') return null;
@@ -6881,7 +6958,11 @@ function renderHome(mc) {
             const nodes = p.nodes || [];
             const day = wbNextWorkday(new Date());
             const start = fmtLocal(day);
-            const t = createNodeTask(p, doneIdx + 1, start, start, getWeekLabel(day), getMonthLabel(day));
+            // 【v22.78 / R15】endDate 不再等于 startDate。
+            //   原实现传 start 作为 endDate → 单日任务，叠加 v22.72「单日不跨天」规则，
+            //   明天没做完就整条消失（G3）。改为 null = 长期任务序列，按天持续排到完成。
+            //   dueDate 同样不硬填，交给节点自身截止信息。
+            const t = createNodeTask(p, doneIdx + 1, start, null, getWeekLabel(day), getMonthLabel(day));
             if (!t) return false;
             markProjectNodesEdited(p); markModified(p);
             console.log('✅ 已自动带出下一节点:', t.title);
@@ -8410,7 +8491,7 @@ function renderProjects(mc) {
                 ? ((t.startDate||'') + ' ~ ' + (t.endDate||t.dueDate||''))
                 : (t.dueDate || '');
             let html = esc(base);
-            const cd = String(t.completedDate || '').slice(0, 10);
+            const cd = effectiveDoneDate(t);   // 【v22.77/R10】统一完成日口径
             if (t.completed && cd) {
                 const mmdd = cd.slice(5).replace('-', '/');
                 html += '<div style="color:#10b981;font-size:11px;margin-top:2px;">· 完成 ' + esc(mmdd) + '</div>';
@@ -10132,14 +10213,22 @@ function renderSettlement(mc) {
             const day = wbNextWorkday(new Date());
             const start = fmtLocal(day);
             const due = f.dueDate || start;
-            appData.tasks.push({
+            // 【v22.78 / R17】dueDate 与 endDate 取同一兜底值，禁止一个空一个有值
+            //   （原实现 dueDate 可为 ''，endDate 必为 due → 同批任务字段口径不一）。
+            const _extra = {
                 id: getNextId(), projectId: pid, nodeIndex: -1, title: title,
                 score: f.score, est_min: f.est_min, origin: f.origin,
                 nextAction: f.nextAction, isHardDeadline: f.isHardDeadline,
-                dueDate: f.dueDate || '', completed: false,
+                dueDate: due, completed: false,
                 weekLabel: getWeekLabel(day), monthLabel: getMonthLabel(day),
                 planDate: start, startDate: start, endDate: due, completedDate: null
-            });
+            };
+            // 【v22.78 / R13】幂等：同一附加任务（title+dueDate 相同且未完成）不重复建
+            if (taskAlreadyExists(_extra)) {
+                showToast('⚠️ 已存在同名同期的附加任务，未重复创建');
+                return;
+            }
+            appData.tasks.push(_extra);
             markNewTask(appData.tasks[appData.tasks.length - 1]);
             saveData();
             syncSettlementsWithProjects();
@@ -10196,11 +10285,18 @@ function renderSettlement(mc) {
                     id: getNextId(), projectId: _pid, nodeIndex: -1, title: title,
                     score: score, est_min: est, origin: item.origin || '',
                     nextAction: nextAction, isHardDeadline: isHard,
-                    dueDate: dueDate || '', completed: false,
+                    // 【v22.78 / R17】dueDate 与 endDate 同口径
+                    dueDate: dueDate || _day0, completed: false,
                     weekLabel: getWeekLabel(_now), monthLabel: getMonthLabel(_now),
                     planDate: _day0, startDate: _day0, endDate: dueDate || _day0,
                     completedDate: null
                 };
+                // 【v22.78 / R13】幂等：同身份未完成任务已存在则不再新建
+                if (taskAlreadyExists(_newTask)) {
+                    showToast('⚠️ 已存在同名同期的任务，未重复创建');
+                    finish();
+                    return;
+                }
                 appData.tasks.push(_newTask);
                 markNewTask(_newTask);   // 【v22.56】登记本机新建，上传成功前不会被拉取抹掉
                 saveData();
@@ -10219,11 +10315,28 @@ function renderSettlement(mc) {
             withTimeoutFallback(commitInboxToPlans([payload]), 30000, false).then(function(ok) {
                 if (!ok) {
                     finish();
+                    // 【v22.78 / R14】排程失败时精确回滚已建的 task 行。
+                    //   原实现不回滚 → 云端留下一条"没人排程"的孤儿任务，
+                    //   用户重试又会再建一条（G2：转入失败留残、重试重复）。
+                    //   按 _newTask.id 精确删除 + 写墓碑，防桌面旧缓存把它推回来。
+                    if (_newTask) {
+                        try {
+                            const _tid = String(_newTask.id);
+                            appData.tasks = (appData.tasks || []).filter(function(t) { return String(t.id) !== _tid; });
+                            if (Array.isArray(appData._deletedTaskIds)) {
+                                if (appData._deletedTaskIds.indexOf(_tid) < 0) appData._deletedTaskIds.push(_tid);
+                            } else {
+                                appData._deletedTaskIds = [_tid];
+                            }
+                            saveData();
+                            console.warn('[v22.78/R14] 排程失败，已回滚任务行:', _tid);
+                        } catch (e) { console.warn('[v22.78/R14] 回滚失败:', e); }
+                    }
                     // 【v22.47】转入失败时先把这一行的编辑内容落盘，避免「白改一场」
                     _persistInboxFields(id, _collectInboxFields(id)).catch(function(e) {
                         console.warn('[v22.47] 转入失败后保存编辑内容异常:', e);
                     });
-                    showToast('⚠️ 转入未在 30 秒内完成，请先看日历：可能已经排进去了，别重复点');
+                    showToast('⚠️ 转入未在 30 秒内完成，已撤回本次创建，可稍后重试');
                     return;
                 }
                 // 【v22.54】把实际排到的日期回填到任务行，让任务分配页与日历口径一致
@@ -11505,8 +11618,10 @@ function renderSettlement(mc) {
                     if (!t || !t.completed) return;
                     if (t.id && inPlan[String(t.id)]) return;   // ① 已排程 → 不重复画
                     // 【v22.65/P0】灰条只画完成当天（旧逻辑按 [startDate,endDate] 铺满，
-                    //   导致休假日/周末也显示完成条）。完成日缺失则回退 startDate 兼容历史数据。
-                    const cd = String(t.completedDate || t.startDate || t.planDate || t.dueDate || '').slice(0, 10);
+                    //   导致休假日/周末也显示完成条）。
+                    // 【v22.77/R10+X24】统一走 effectiveDoneDate：原实现 startDate 优先，
+                    //   与周报口径（dueDate 优先）不一致，同一条任务可能算进不同的周。
+                    const cd = effectiveDoneDate(t);
                     if (!cd || cd !== ds) return;
                     // 休假日/周末当天不画完成条
                     // 【v22.66/P0-fix】wbIsWorkday 内部用 d.getFullYear()，必须传 Date 而非日期字符串；
@@ -13461,9 +13576,8 @@ function fivePartWeeklyData() {
         //      通常是项目开始日（可能几个月前），导致"本周刚做完、但开始日很早"的
         //      任务被判成"不是本周完成"而漏统计
         //      （实测：可扬-环评-报告编制 11-02 开始 / 12-09 截止，本周完成却没进周报）。
-        const cd = String(t.completedDate || '').slice(0, 10);
-        const eff = cd || String(t.dueDate || t.due_date || t.endDate ||
-                                t.planDate || t.plan_date || '').slice(0, 10);
+        // 【v22.77/R10】统一走 effectiveDoneDate（completedDate → dueDate/endDate → planDate/startDate）
+        const eff = effectiveDoneDate(t);
         if (!eff || eff < ws || eff > we) return;   // 无日期 或 不在本周 → 不计
         pushDone(t.title, t.id ? ('id:' + t.id) : ('t:' + t.title));
     });
@@ -13477,8 +13591,7 @@ function fivePartWeeklyData() {
           if (!d) {
               const _t = p.task_id ? all.filter(function(t) {
                   return String(t.id) === String(p.task_id); })[0] : null;
-              const _cd = _t ? (String(_t.completedDate || '').slice(0, 10) ||
-                                String(_t.dueDate || _t.endDate || '').slice(0, 10)) : '';
+              const _cd = _t ? effectiveDoneDate(_t) : '';   // 【v22.77/R10】统一口径
               if (!_cd || _cd < ws || _cd > we) return;
           } else if (d < ws || d > we) {
               return;
