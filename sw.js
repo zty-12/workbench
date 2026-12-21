@@ -1,6 +1,6 @@
-// sw.js - v109 断流根治：导航请求用 64KB Range 分段拉取拼接，绕开 CDN 对大响应的随机截断。
+// sw.js - v111 断流根治：导航请求用 64KB Range 分段拉取拼接，绕开 CDN 对大响应的随机截断。
 // 双层保险：SW 层（本文件）+ 页面首屏哨兵，都做完整性校验与 Range 自愈。
-const CACHE_NAME = 'workbench-v110';
+const CACHE_NAME = 'workbench-v111';
 const urlsToCache = ['manifest.json'];  // 不再缓存首页，避免缓存到截断副本
 const END_MARK = '<!--' + 'WB-END-OF-FILE' + '-->';
 const CHUNK = 65536;
