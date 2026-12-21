@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.75">
+    <meta name="app-version" content="22.76">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -1874,7 +1874,9 @@ function _timerNormalize(o) {
     });
     let active = null;
     if (o.active && o.active.taskId && o.active.startedAt) {
-        active = { taskId: o.active.taskId, startedAt: o.active.startedAt };
+        // 【v22.76/R4】active 必须保留 kind，否则返工暂停后继续会丢 rework 标记。
+        active = { taskId: o.active.taskId, startedAt: o.active.startedAt,
+                   kind: o.active.kind || null };
     }
     return { tasks: tasks, active: active, updatedAt: Number(o.updatedAt || 0) };
 }
@@ -1988,14 +1990,16 @@ function wbStartTimer(tid, kind) {
     const a = WB_TIMER.active;
     if (a && a.taskId === String(tid)) return;  // 已在计时，忽略
     if (a) {
-        // 短切换宽限：本次若切回同一任务且上一段 <2min，合并（撤销收尾）
+        // 【v22.76/R8】"暂停后 2min 内继续同一任务"的合并已移到 wbResumeTimer；
+        //   此处是"切到不同任务"，正常收尾上一段。
         wbTimerCloseActive(now);
     }
     const rec = _timerRec(tid);
     const run = { s: now };
     if (kind === 'rework') run.kind = 'rework';
     rec.runs.push(run);
-    WB_TIMER.active = { taskId: String(tid), startedAt: now };
+    // 【v22.76/R4】写 active 时带上 kind，供 resume 读取。
+    WB_TIMER.active = { taskId: String(tid), startedAt: now, kind: kind || null };
     saveTimers();
     if (typeof showToast === 'function') showToast(kind === 'rework' ? '🔁 已开始返工计时' : '▶ 已开始计时');
 }
@@ -2018,7 +2022,22 @@ function wbPauseTimer(tid) {
 function wbResumeTimer(tid) {
     const a = WB_TIMER.active;
     if (a && a.taskId === String(tid)) return;
-    wbStartTimer(tid);
+    // 【v22.76/R4+R8】继续计时：若别的任务正在计时，先收尾它，避免留下未闭合段。
+    if (a && a.taskId !== String(tid)) wbTimerCloseActive(new Date().toISOString());
+    // 【v22.76/R4+R8】继续计时：暂停后 2min 内继续同一任务则撤销上一段收尾、续成同一段
+    //   （R8 兑现"短切换合并"承诺）；并继承上一段 kind，返工继续保住 rework 标记（R4）。
+    const rec = _timerRec(tid);
+    const last = rec.runs[rec.runs.length - 1];
+    if (last && last.e && (new Date() - new Date(last.e)) < _SHORT_SWITCH_MS) {
+        delete last.e;
+        rec.actualMin = calcActualMin(rec.runs);
+        WB_TIMER.active = { taskId: String(tid), startedAt: last.s, kind: last.kind || null };
+        saveTimers();
+        if (typeof showToast === 'function') showToast('▶ 已继续计时（合并短间隔）');
+        return;
+    }
+    const kind = (a && a.taskId === String(tid)) ? (a.kind || undefined) : undefined;
+    wbStartTimer(tid, kind);
 }
 function wbActiveElapsedMin() {
     const a = WB_TIMER.active;
@@ -2715,10 +2734,11 @@ async function mergeCloudStateBeforeUpload() {
         if (cloudDone === !!localTask.completed) return;
         localTask.completed = cloudDone;
         if (cloudDone) {
-            const cd = ct.completed_date || fmtLocal();
-            localTask.completedDate = cd;
-            // 已完成任务截断结束日到完成日，避免日历仍显示原长条
-            if (!localTask.endDate || localTask.endDate > cd) localTask.endDate = cd;
+            // 【v22.76/R1】绝不臆造今天：云端完成日为空时退回本地已有值，没有就留空。
+            //   删掉原 || fmtLocal()（会把 12-02 完成的任务每次拉取改成"今天完成"）。
+            const cd = ct.completed_date || localTask.completedDate || '';
+            localTask.completedDate = cd || null;
+            // 【v22.76/R1+D3】endDate 是排期结束日，完成动作不再改它（R19 根治），日历完成条改由 completedDate 判定。
         } else {
             localTask.completedDate = null;
             localTask.endDate = ct.end_date || localTask.dueDate || localTask.planDate || null;
@@ -4117,6 +4137,9 @@ async function loadFromSupabase() {
             let _dbgChanged = 0;
             appData.tasks.forEach(local => {
                 const ct = cloudById.get(local.id);
+                // 【v22.76/R9】与上传侧(2710/2713)同构：本地有新鲜完成改动/记录改动时不被云端旧值打回。
+                //   原实现只在这里缺保护 → 刚勾完成遇拉取被回滚。
+                if (hasFreshDoneEdit(local) || hasPendingMod(local)) return;
                 if (ct && ct.completed !== local.completed) {
                     local.completed = !!ct.completed;
                     _dbgChanged++;
@@ -4128,8 +4151,7 @@ async function loadFromSupabase() {
                         //   现在只信云端真实值或本地已有值；都没有就留空，由周报口径兜底。
                         const cd = ct.completed_date || local.completedDate || null;
                         local.completedDate = cd;
-                        // 已完成任务截断结束日到完成日，避免日历仍显示原长条
-                        if (cd && (!local.endDate || local.endDate > cd)) local.endDate = cd;
+                        // 【v22.76/R1+D3】endDate 不再因完成被截断，语义回归"计划结束日"。
                     } else {
                         local.completedDate = null;
                         // 取消完成时恢复原始结束日（若有）
@@ -4239,6 +4261,42 @@ async function loadFromSupabase() {
                 from += pageSize;
             }
             if (out.length >= 50000) console.warn('⚠️ ' + table + ' 已达分页上限 50000 行，请检查数据量');
+            return out;
+        }
+
+        // 【v22.76/R6】按 task_id 分页拉全量排程片段（原三处 .limit(200) 是功能性截断，
+        //   长期任务片段超 200 时改日期只改前 200、删任务删不干净）。
+        async function fetchPlanRowsByTask(tid, columns) {
+            const out = [];
+            let from = 0, pageSize = 500;
+            for (let guard = 0; guard < 100; guard++) {
+                const { data, error } = await withTimeout(
+                    supabaseClient.from('task_plans').select(columns || '*')
+                        .eq('task_id', String(tid)).range(from, from + pageSize - 1),
+                    WB_REQ_TIMEOUT, '拉取 task_plans');
+                if (error) throw error;
+                const rows = data || [];
+                out.push(...rows);
+                if (rows.length < pageSize) break;
+                from += pageSize;
+            }
+            return out;
+        }
+        // 【v22.76/R6】读今天及以后全部排程片段（原两处 .limit(500) 截断会让排程算法漏看旧片段）。
+        async function fetchPlanRowsFromToday(today) {
+            const out = [];
+            let from = 0, pageSize = 500;
+            for (let guard = 0; guard < 100; guard++) {
+                const { data, error } = await withTimeout(
+                    supabaseClient.from('task_plans').select('*')
+                        .gte('plan_date', today).range(from, from + pageSize - 1),
+                    WB_REQ_TIMEOUT, '拉取 task_plans');
+                if (error) throw error;
+                const rows = data || [];
+                out.push(...rows);
+                if (rows.length < pageSize) break;
+                from += pageSize;
+            }
             return out;
         }
 
@@ -6694,6 +6752,8 @@ function renderHome(mc) {
             if (!t) return;
             t.completed = !t.completed;
             t.completedDate = t.completed ? fmtLocal() : null;
+            // 【v22.76/R3】附加任务完成也收尾计时（原来漏掉）
+            if (t.completed) wbFinishTimerFor(t);
             markTaskDoneEdited(t); markModified(t); saveData();
             syncSettlementsWithProjects();
             renderHome(document.getElementById('mainContent'));
@@ -6732,7 +6792,8 @@ function renderHome(mc) {
                 if (t) {
                     t.completed = true;
                     t.completedDate = today;
-                    t.endDate = today;
+                    // 【v22.76/R3+D3】不再写 endDate；收尾计时
+                    wbFinishTimerFor(t);
                     markTaskDoneEdited(t);   // 【v21.25】本地改动标记
                     markModified(t);   // 【v21.59】记录级修改标记（须在完成态赋值之后）
                 }
@@ -6750,7 +6811,8 @@ function renderHome(mc) {
                     if (t.completed) return;
                     t.completed = true;
                     t.completedDate = today;
-                    t.endDate = today;
+                    // 【v22.76/R3+D3】不再写 endDate；收尾计时
+                    wbFinishTimerFor(t);
                     markTaskDoneEdited(t);
                     markModified(t);
                 });
@@ -6843,7 +6905,8 @@ function renderHome(mc) {
                 if (n.status === 'done') {
                     t.completed = true;
                     t.completedDate = today;
-                    t.endDate = today;
+                    // 【v22.76/R3+D3】不再写 endDate；收尾计时
+                    wbFinishTimerFor(t);
                 } else {
                     t.completed = false;
                     t.completedDate = null;
@@ -7095,10 +7158,9 @@ function deleteTask(tid) {
 function deletePlansForTask(tid) {
     if (!tid) return Promise.resolve(0);
     if (!supabaseClient || !getSupabaseConfig()) return Promise.resolve(0);
-    return supabaseClient.from('task_plans').select('id').eq('task_id', String(tid)).limit(200)
-      .then(function(res) {
-        if (res.error) { console.warn('[v22.60] 读 task_plans 失败:', res.error); return 0; }
-        const ids = (res.data || []).map(function(r) { return String(r.id); }).filter(Boolean);
+    return fetchPlanRowsByTask(tid, 'id')
+      .then(function(rows) {
+        const ids = (rows || []).map(function(r) { return String(r.id); }).filter(Boolean);
         if (!ids.length) return 0;
         // ① 先写墓碑（桌面端 _upload_plans 上传前会读云端墓碑剔除旧片段，
         //   否则桌面本地残留的旧片段会被重新 POST 回云端 → 「删了又冒出来」）。
@@ -7158,23 +7220,22 @@ function deletePlansForTask(tid) {
         //     · 只改 plan_date，绝不碰 status / recorded_min（完成态是既成事实）；
         //     · 该任务本来就没有排程片段 → 不做任何事（纯 tasks 行任务不受影响）；
         //     · 云端失败 → 明确提示，不静默吞掉。
-        function syncPlanDateForTask(tid, newDate) {
+        function syncPlanDateForTask(tid, newDate, more) {
             if (!tid || !newDate) return Promise.resolve(0);
             if (!supabaseClient || !getSupabaseConfig()) return Promise.resolve(0);
-            return supabaseClient.from('task_plans').select('id,plan_date,task_id')
-              .eq('task_id', String(tid)).limit(200)
-              .then(function(res) {
-                if (res.error) {
-                    console.error('[v22.59] 读 task_plans 失败:', res.error);
-                    showToast('⚠️ 排程同步失败：' + (res.error.message || ''));
-                    return 0;
-                }
-                const rows = res.data || [];
-                if (!rows.length) return 0;      // 该任务没有排程片段 → 无需同步
-                // 只改日期，不动其它字段（单点 PATCH，避免费整表覆盖）
-                const ids = rows.map(function(r) { return String(r.id); });
+            // 【v22.76/R7】more={endDate,dueDate} 时一并 PATCH，保持双端日期一致。
+            more = more || {};
+            return fetchPlanRowsByTask(tid, 'id,plan_date,task_id')
+              .then(function(rows) {
+                const rows2 = rows || [];
+                if (!rows2.length) return 0;      // 该任务没有排程片段 → 无需同步
+                // 【v22.76/R7】只改日期与更全字段，不动 status/recorded_min（完成态既成事实）
+                const ids = rows2.map(function(r) { return String(r.id); });
+                const _patch = { plan_date: newDate };
+                if (more.endDate) _patch.end_date = more.endDate;
+                if (more.dueDate) _patch.due_date = more.dueDate;
                 return supabaseClient.from('task_plans')
-                  .update({ plan_date: newDate })
+                  .update(_patch)
                   .in('id', ids)
                   .then(function(up) {
                     if (up.error) {
@@ -7204,16 +7265,11 @@ function deletePlansForTask(tid) {
         function syncPlanTimeForTask(tid, newDate, slotMode) {
             if (!tid || !newDate) return Promise.resolve(0);
             if (!supabaseClient || !getSupabaseConfig()) return Promise.resolve(0);
-            return supabaseClient.from('task_plans').select('id,plan_date,slot,status')
-              .eq('task_id', String(tid)).limit(200)
-              .then(function(res) {
-                if (res.error) {
-                    console.error('[v22.62] 读 task_plans 失败:', res.error);
-                    return 0;
-                }
-                const rows = res.data || [];
-                if (!rows.length) return 0;
-                const ids = rows.map(function(r) { return String(r.id); });
+            return fetchPlanRowsByTask(tid, 'id,plan_date,slot,status')
+              .then(function(rows) {
+                const rows2 = rows || [];
+                if (!rows2.length) return 0;
+                const ids = rows2.map(function(r) { return String(r.id); });
                 const patch = { plan_date: newDate };
                 if (slotMode === 'am' || slotMode === 'pm') patch.slot = slotMode;
                 // 注意：不按 done 过滤——用户明确要求已完成任务也能改排程时段；
@@ -7323,13 +7379,13 @@ function deletePlansForTask(tid) {
                 const jobs = [];
                 if (planChanged) jobs.push(syncPlanTimeForTask(t.id, nd, slotMode));
                 if (doneChanged) jobs.push(syncCompletedDateForTask(t.id, cd));
-                // 【v22.67】时段偏好落 task_slots（已完成任务无 task_plans 行，靠这里才真正生效）。
-                //   auto=清除该任务的时段偏好（恢复默认上午），am/pm=写入对应格。
+                // 【v22.76/R5+D6】"全天(保持原样)"=真的保持：auto 时不删现有偏好。
+                //   原实现 auto=delete 会把下午任务打回上午（圣鼎 bug 的隐藏复现路径）。
+                //   只有明确选 am/pm 才写入对应格。
                 if (slotMode === 'am' || slotMode === 'pm') {
                     WB_SLOTS.tasks[String(t.id)] = slotMode;
-                } else {
-                    delete WB_SLOTS.tasks[String(t.id)];
                 }
+                // 不再 delete —— 与 UI 文案"保持原样"一致。
                 jobs.push(saveTaskSlots());
                 _slotsInvalidateCache();
                 if (typeof _slotsRender === 'function') _slotsRender(true);
@@ -7390,10 +7446,21 @@ function deletePlansForTask(tid) {
                 showToast('✅ 起止时间已更新并同步');
                 // 【v22.59】同步云端 task_plans 排程的日期（否则日历仍画在旧日期，
                 //   同一任务在两个位置出现，用户看起来就是"显示了两个任务"）。
-                syncPlanDateForTask(t.id, s);
+                // 【v22.76/R7】改起止日期要把 start/end/due 全字段同步云端，
+                //   原 syncPlanDateForTask 只 PATCH plan_date → 桌面/另一浏览器拿到旧结束日。
+                syncPlanDateForTask(t.id, s, { endDate: e, dueDate: e });
             });
             overlay.querySelector('#teCancelBtn').addEventListener('click', function() { overlay.remove(); });
         }
+
+// 【v22.76/R3】统一完成收尾：4 个完成入口共用，关闭正在计时的段。
+//   D3=3A：endDate 是排期结束日，完成动作不再写它（完成日只在 completedDate）。
+function wbFinishTimerFor(t) {
+    if (t && typeof wbTimerCloseActive === 'function' && wbTimerActiveTaskId() === String(t.id)) {
+        wbTimerCloseActive(new Date().toISOString());
+        saveTimers();
+    }
+}
 
 function toggleTask(tid, chk) {
     const t = appData.tasks.find(tt => tt.id === tid);
@@ -7402,14 +7469,11 @@ function toggleTask(tid, chk) {
     markTaskDoneEdited(t);   // 【v21.25】标记本地改动，上传前合并时以本地为准（取消完成才能生效）
     if (chk) {
         t.completedDate = fmtLocal();
-        t.endDate = t.completedDate;
-        // 【v22.65/A】完成时自动收尾正在计时的段，净专注落库（ADR-003 完成时结算）
-        if (typeof wbTimerCloseActive === 'function' && wbTimerActiveTaskId() === String(t.id)) {
-            wbTimerCloseActive(new Date().toISOString());
-            saveTimers();
-        }
+        // 【v22.76/R3+D3】不再写 endDate；完成时统一收尾计时
+        wbFinishTimerFor(t);
     } else {
         t.completedDate = null;
+        // 【v22.76/R3+D3】取消完成恢复排期结束日（用 dueDate/planDate，不臆造）
         t.endDate = t.dueDate || t.planDate || null;
     }
     // 【v21.59】必须在 completedDate/endDate 赋值之后再打标：
@@ -10298,10 +10362,9 @@ function renderSettlement(mc) {
             if (!supabaseClient || !getSupabaseConfig()) return Promise.resolve(false);
             const today = fmtLocal(new Date());
             // 【v22.5】先读云端现有排程 → 跑排程算法 → 写回（不再硬编码 slot='am'）
-            return supabaseClient.from('task_plans').select('*').gte('plan_date', today).limit(500)
-              .then(function(res) {
-                if (res.error) { console.error('[v22.5] 读取现有排程失败:', res.error); return false; }
-                const existing = (res.data || []).map(function(p) { return Object.assign({}, p); });
+            return fetchPlanRowsFromToday(today)
+              .then(function(rows) {
+                const existing = (rows || []).map(function(p) { return Object.assign({}, p); });
                 return loadPlanConfigFromCloud().then(function(cfg) {
                     const r = _slotsScheduleInsert(existing, items, cfg, today);
                     const newRows = r.plans.filter(function(p) { return (p.plan_date || '') >= today; });
@@ -10631,9 +10694,9 @@ function renderSettlement(mc) {
             // 【v22.23】先把云端墓碑拉进本地镜像：stale 判定要靠它识别
             //   "该删却没删干净"的遗留片段。失败不阻断重排，只是少一层保险。
             fetchPlanTombstones();
-            return supabaseClient.from('task_plans').select('*').gte('plan_date', today).limit(500)
-              .then(function(res) {
-                  const existing = (res.data || []).map(function(p) { return Object.assign({}, p); });
+            return fetchPlanRowsFromToday(today)
+              .then(function(rows) {
+                  const existing = (rows || []).map(function(p) { return Object.assign({}, p); });
                   const keep = existing.filter(function(p) {
                       return !(removedIds && removedIds.indexOf(p.id) >= 0);
                   });
@@ -13423,11 +13486,19 @@ function fivePartWeeklyData() {
           pushDone(p.title, p.task_id ? ('id:' + p.task_id) : ('p:' + (p.title || '')));
       });
     // 未完成：排除已计入完成项的，避免同一任务同时出现在两栏
+    // 【v22.76/R2】doneKeys 改用 task_id 键，与 doneTasks(13405) 同口径。
+    //   原实现只取标题：改标题后旧标题残留、同名任务误判 → 同一任务两栏都出现。
     const doneKeys = {};
     weekPlans.forEach(function(p) {
-        if (String(p.status || '') === 'done' && p.title) doneKeys[String(p.title).trim()] = 1;
+        if (String(p.status || '') === 'done') {
+            if (p.task_id) doneKeys['id:' + p.task_id] = 1;
+            else if (p.title) doneKeys['t:' + String(p.title).trim()] = 1;
+        }
     });
-    const pending = all.filter(function(t) { return !t.completed && !doneKeys[String(t.title || '').trim()]; });
+    const pending = all.filter(function(t) {
+        return !t.completed && !(t.id && doneKeys['id:' + t.id]) &&
+               !doneKeys['t:' + String(t.title || '').trim()];
+    });
     const carriedPlans = weekPlans.filter(function(p) { return p.status === 'carried'; });
     const blockers = [];
     (appData.projects || []).forEach(function(p) {
