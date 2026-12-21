@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.78">
+    <meta name="app-version" content="22.79">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -6902,6 +6902,13 @@ function renderHome(mc) {
         function isAutoNextNodeEnabled() {
             try { return localStorage.getItem('wb_auto_next_node') !== '0'; } catch (e) { return true; }
         }
+        // 【v22.79 / R18】完成态单一真相源开关。
+        //   开启（默认）：完成态只认 tasks.completed + completedDate，
+        //     task_plans.status 降级为"排程执行状态"，统计层不再并入它。
+        //   关闭：回到 v22.21 的「双来源并集」旧口径（一键回滚）。
+        function isDoneSingleSourceEnabled() {
+            try { return localStorage.getItem('WB_DONE_SINGLE_SOURCE') !== '0'; } catch (e) { return true; }
+        }
         function toggleAutoNextNode() {
             const next = !isAutoNextNodeEnabled();
             try { localStorage.setItem('wb_auto_next_node', next ? '1' : '0'); } catch (e) {}
@@ -13582,6 +13589,13 @@ function fivePartWeeklyData() {
         pushDone(t.title, t.id ? ('id:' + t.id) : ('t:' + t.title));
     });
     const weekPlans = (window._allPlansForWeek || []);
+    // 【v22.79 / R18】完成态单一真相源：
+    //   task_plans.status 降级为"排程执行状态"，不再并入完成统计。
+    //   前置体检已确认：task_plans.status='done' 但关联 tasks.completed=false 的孤儿行为 0 条，
+    //   因此切换不会丢任何"已完成"记录。
+    //   开关 WB_DONE_SINGLE_SOURCE=0 可一键回到 v22.21 的双来源并集旧口径。
+    const _singleSrc = (typeof isDoneSingleSourceEnabled === 'function') ? isDoneSingleSourceEnabled() : true;
+    if (!_singleSrc) {
     weekPlans.filter(function(p) { return String(p.status || '') === 'done'; })
       .forEach(function(p) {
           const d = String(p.plan_date || '').slice(0, 10);
@@ -13598,12 +13612,15 @@ function fivePartWeeklyData() {
           }
           pushDone(p.title, p.task_id ? ('id:' + p.task_id) : ('p:' + (p.title || '')));
       });
+    }
     // 未完成：排除已计入完成项的，避免同一任务同时出现在两栏
     // 【v22.76/R2】doneKeys 改用 task_id 键，与 doneTasks(13405) 同口径。
     //   原实现只取标题：改标题后旧标题残留、同名任务误判 → 同一任务两栏都出现。
     const doneKeys = {};
     weekPlans.forEach(function(p) {
-        if (String(p.status || '') === 'done') {
+        // 【v22.79/R18】单一真相源下，排程 status 不再参与"已完成"判定，
+        //   这里只保留旧口径时才把它算进排除集。
+        if (!_singleSrc && String(p.status || '') === 'done') {
             if (p.task_id) doneKeys['id:' + p.task_id] = 1;
             else if (p.title) doneKeys['t:' + String(p.title).trim()] = 1;
         }
