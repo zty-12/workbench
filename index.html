@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.87">
+    <meta name="app-version" content="22.88">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -14076,8 +14076,52 @@ function fivePartWeeklyData() {
         const db = String(b.dueDate || b.planDate || b.startDate || '9999').slice(0, 10);
         return da.localeCompare(db);
     });
+    // 【v22.88】本周进展：长期任务即使做不完，也要能体现本周投入与推进。
+    //   原周报只看「本周完成」+「全项目累计进度」，长期任务一周内做不完 →
+    //   周报显示"本周暂无完成"，看起来像这周什么都没干（用户实测反馈）。
+    //   判据（满足任一即算本周有推进）：
+    //     ① 本周有计时记录（最硬的证据：真的投入了时间）；
+    //     ② 未完成 且 startDate ≤ 周末（长期任务一旦开始，就一直在推进）；
+    //     ③ 已完成且完成日在本周（已在 doneTasks 里，此处去重）。
+    const _taskMin = {};   // {tid: 本周分钟}
+    const _hasTimer = (typeof WB_TIMER !== 'undefined' && WB_TIMER && WB_TIMER.tasks);
+    if (_hasTimer) {
+        const _d0 = new Date(wsDate);
+        for (let _i = 0; _i < 7; _i++) {
+            const _d = new Date(_d0); _d.setDate(_d0.getDate() + _i);
+            const _ds = fmtLocal(_d);
+            all.forEach(function(t) {
+                if (!t || !t.id) return;
+                if (typeof wbTimerMinOnDay !== 'function') return;
+                const m = wbTimerMinOnDay(t.id, _ds);
+                if (m > 0) _taskMin[String(t.id)] = (_taskMin[String(t.id)] || 0) + m;
+            });
+        }
+    }
+    const _weekProgress = [];
+    all.forEach(function(t) {
+        if (!t || !t.id) return;
+        const tid = String(t.id);
+        const mins = _taskMin[tid] || 0;
+        const isDoneThisWeek = doneTasks.some(function(d) { return d.title === String(t.title || '').trim(); });
+        if (isDoneThisWeek) return;                 // 已完成项在「本周完成」栏，不重复
+        if (t.completed) return;                     // 已完成但不在本周 → 不算本周进展
+        const sd = String(t.startDate || t.planDate || t.dueDate || '').slice(0, 10);
+        const started = sd && sd <= we;              // 已开始（不要求本周内结束）
+        if (!mins && !started) return;
+        const p = (appData.projects || []).find(function(pr) { return String(pr.id) === String(t.projectId); });
+        _weekProgress.push({
+            title: String(t.title || '').trim(),
+            min: mins,
+            project: p ? p.company : '',
+            pct: p ? getProgressPercent(p.nodes) : null,
+            started: !!started
+        });
+    });
+    // 有计时的排前面，其次按开始日
+    _weekProgress.sort(function(a, b) { return (b.min - a.min); });
     return { doneTasks: doneTasks, pending: pending, carriedPlans: carriedPlans,
-             nextPending: nextPending,
+             nextPending: nextPending, weekProgress: _weekProgress,
              blockers: blockers, breakpoints: _bp, doneNodes: doneNodes };
 }
 // 【v22.21】本周计划缓存：原 _allPlansForWeek 只有读取、从未被赋值，
@@ -14271,10 +14315,32 @@ function generateReportContent(type, fieldName) {
 
     // ---- 完成进度 ----
     if (field.includes('进度') || field.includes('完成') || field.includes('达成')) {
+        // 【v22.88】改为「本周进展在前，全项目累计在后」。
+        //   原实现只报全项目累计（"总体进度 5%"），与本周工作无关 →
+        //   本周推进再多也显示不出来，长期任务尤其明显。
+        const _wp = fivePartWeeklyData().weekProgress || [];
+        const _totalMin = _wp.reduce(function(a, x) { return a + (x.min || 0); }, 0);
+        const _fmtMin = function(m) {
+            m = Math.round(m || 0);
+            if (m < 60) return m + ' 分钟';
+            const h = Math.floor(m / 60), r = m % 60;
+            return r ? (h + ' 小时 ' + r + ' 分') : (h + ' 小时');
+        };
+        let _week = '';
+        if (_wp.length) {
+            _week = '【本周进展】\n';
+            _week += '本周推进 ' + _wp.length + ' 项' + (_totalMin ? ('，投入 ' + _fmtMin(_totalMin)) : '') + '。\n';
+            _week += _wp.map(function(x) {
+                let s = '• ' + x.title;
+                if (x.min) s += '：投入 ' + _fmtMin(x.min);
+                if (x.pct !== null && x.pct !== undefined) s += (x.min ? '，' : '：') + '当前累计 ' + x.pct + '%';
+                return s;
+            }).join('\n') + '\n\n';
+        }
         const total = activeProjects.length;
         const done = activeProjects.filter(p => calcStatus(p.nodes) === 'done').length;
         const progressProjects = activeProjects.filter(p => calcStatus(p.nodes) === 'progress');
-        const pending = activeProjects.filter(p => calcStatus(p.nodes) === 'pending');
+        const pendingP = activeProjects.filter(p => calcStatus(p.nodes) === 'pending');
         const overallPct = total === 0 ? 0 : Math.round(done / total * 100);
         const allProj = activeProjects.map(p => {
             const pct = getProgressPercent(p.nodes);
@@ -14283,7 +14349,7 @@ function generateReportContent(type, fieldName) {
             const totalNodes = p.nodes.length;
             return `${p.company}（${tpl ? tpl.name : '未知'}）完成${pct}%（${doneNodes}/${totalNodes}个节点）`;
         }).join('；');
-        return `总体进度：${overallPct}%（已完成 ${done}/${total}）\n进行中：${progressProjects.length} 个，未开始：${pending.length} 个。\n各项目详情：${allProj}`;
+        return _week + `【项目累计】总体进度：${overallPct}%（已完成 ${done}/${total}）\n进行中：${progressProjects.length} 个，未开始：${pendingP.length} 个。\n各项目详情：${allProj}`;
     }
 
     // ---- 下周计划 ----
