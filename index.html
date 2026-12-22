@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.86">
+    <meta name="app-version" content="22.87">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -13965,9 +13965,39 @@ function fivePartWeeklyData() {
             else if (p.title) doneKeys['t:' + String(p.title).trim()] = 1;
         }
     });
+    // 【v22.87/P0-1】未完成栏必须限定在本周，并挂上结转原因。
+    //   原实现只排除 doneKeys：R18 改单一真相源后 doneKeys 在默认配置下恒为空，
+    //   于是 pending 退化成「全部未完成任务的全集」→ 几个月前的旧任务也挤进本周周报
+    //   （实测：本周 12-21~12-27，却列出 12-18 就结束的任务）。
+    //   现口径：与本周有交集（start ≤ 周末 && end ≥ 周一），无日期的不计入。
+    // 【v22.87/P1-2】把 task_plans.reason 挂到任务上，供「未完成原因」字段读取；
+    //   原来永远输出「（原因待补）」，即使复盘时填过结转原因。
+    const _ws = ws, _we = we;
+    const _reasonOf = {};
+    weekPlans.forEach(function(p) {
+        const _r = String(p.reason || '').trim();
+        if (!_r) return;
+        if (p.task_id) _reasonOf['id:' + p.task_id] = _r;
+        else if (p.title) _reasonOf['t:' + String(p.title).trim()] = _r;
+    });
+    const _inWeek = function(t) {
+        const sd = String(t.startDate || t.planDate || t.dueDate || '').slice(0, 10);
+        const ed = String(t.endDate || t.dueDate || t.planDate || t.startDate || '').slice(0, 10);
+        if (!sd && !ed) return false;
+        const a = sd || ed, b = ed || sd;
+        return !(b < _ws || a > _we);      // 区间有交集
+    };
     const pending = all.filter(function(t) {
-        return !t.completed && !(t.id && doneKeys['id:' + t.id]) &&
-               !doneKeys['t:' + String(t.title || '').trim()];
+        if (t.completed) return false;
+        if (t.id && doneKeys['id:' + t.id]) return false;
+        if (doneKeys['t:' + String(t.title || '').trim()]) return false;
+        if (!_inWeek(t)) return false;                       // 【v22.87/P0-1】
+        return true;
+    }).map(function(t) {
+        // 【v22.87/P1-2】带上结转原因，供「未完成原因」字段输出
+        const _r = (t.id && _reasonOf['id:' + t.id]) ||
+                   _reasonOf['t:' + String(t.title || '').trim()] || '';
+        return Object.assign({}, t, { reason: _r });
     });
     const carriedPlans = weekPlans.filter(function(p) { return p.status === 'carried'; });
     const blockers = [];
@@ -13994,8 +14024,12 @@ function fivePartWeeklyData() {
     });
     // 【v22.51】本周完成的节点（含整项目完成）：点节点完成不写 tasks，原五段式周报漏掉这类工作，
     //   导致"本周实际全完成的项目"不出现在周报里。以 node.completedDate 落在本周为判据。
+    // 【v22.87/P1-1】遍历范围与月报对齐：只统计未归档项目。
+    //   原来用 appData.projects（含归档/搁置/终止），同一节点周报算、月报不算。
     const doneNodes = [];
-    (appData.projects || []).forEach(function(p) {
+    (appData.projects || []).filter(function(p) {
+        return ['archived', 'shelved', 'terminated'].indexOf(p.status) < 0 && !p.archived;
+    }).forEach(function(p) {
         (p.nodes || []).forEach(function(n, idx) {
             if (n.status !== 'done') return;
             // 【v22.53 兜底】节点没有 completedDate 时（桌面端 v22.49 及以前勾完成不写日期），
@@ -14021,7 +14055,29 @@ function fivePartWeeklyData() {
                              project: p.company, pct: _pct });
         });
     });
+    // 【v22.87/P1-3】下周重点：取「下周有排程」的未完成任务，按开始日排序。
+    //   原实现用 pending.slice(0,3) —— pending 是全量未完成任务、无排序，
+    //   「下周三件事」会随机挑出几个月前的旧任务。
+    const _nws = new Date(wsDate); _nws.setDate(_nws.getDate() + 7);
+    const _nwsStr = fmtLocal(_nws);
+    const _nwe = new Date(_nws); _nwe.setDate(_nwe.getDate() + 6);
+    const _nweStr = fmtLocal(_nwe);
+    const _inNextWeek = function(t) {
+        const sd = String(t.startDate || t.planDate || t.dueDate || '').slice(0, 10);
+        const ed = String(t.endDate || t.dueDate || t.planDate || t.startDate || '').slice(0, 10);
+        if (!sd && !ed) return false;
+        const a = sd || ed, b = ed || sd;
+        return !(b < _nwsStr || a > _nweStr);
+    };
+    const nextPending = all.filter(function(t) {
+        return !t.completed && _inNextWeek(t);
+    }).sort(function(a, b) {
+        const da = String(a.dueDate || a.planDate || a.startDate || '9999').slice(0, 10);
+        const db = String(b.dueDate || b.planDate || b.startDate || '9999').slice(0, 10);
+        return da.localeCompare(db);
+    });
     return { doneTasks: doneTasks, pending: pending, carriedPlans: carriedPlans,
+             nextPending: nextPending,
              blockers: blockers, breakpoints: _bp, doneNodes: doneNodes };
 }
 // 【v22.21】本周计划缓存：原 _allPlansForWeek 只有读取、从未被赋值，
@@ -14096,8 +14152,10 @@ function generateReportContent(type, fieldName) {
         return p.length ? p.map(function(t) { return '- ' + t.title + (t.reason ? '（' + t.reason + '）' : '（原因待补）'); }).join('\n') : '暂无未完成任务。';
     }
     if (field.includes('下周') && (field.includes('三件事') || field.includes('重点') || field.includes('件事'))) {
-        const p = fivePartWeeklyData().pending.slice(0, 3);
-        return p.length ? p.map(function(t, i) { return (i + 1) + '. ' + t.title; }).join('\n') : '下周三件事待定。';
+        // 【v22.87/P1-3】改取「下周有排程」的任务（按截止日排序），
+        //   原实现从全量未完成任务里 slice(0,3)，会挑出几个月前的旧任务。
+        const p = (fivePartWeeklyData().nextPending || []).slice(0, 3);
+        return p.length ? p.map(function(t, i) { return (i + 1) + '. ' + t.title; }).join('\n') : '下周三件事待定（下周暂无排程）。';
     }
     // 【v22.29】工时分布：按项目聚合本周 task_plans 的 seg_min。
     //   口径说明：seg_min 是"这一段排了多少分钟"，done 与 planned 都计入——
@@ -14271,9 +14329,25 @@ function generateReportContent(type, fieldName) {
 
     // ---- 本月工作 ----
     if (field.includes('本月') && (field.includes('工作') || field.includes('内容') || field.includes('任务'))) {
-        const monthTasks = allTasks.filter(t => {
-            const due = t.dueDate || t.planDate || t.startDate;
-            return due && due >= monthStartStr && due <= monthEndStr;
+        // 【v22.87/P0-2】本月工作改为「按完成日」统计，并区分完成 / 计划中。
+        //   原实现按 dueDate||planDate||startDate 落月过滤 —— 上月截止、本月完成的任务
+        //   会被算到上月的月报里；本月实际做完的反而可能不进。
+        //   现口径：
+        //     · 已完成：effectiveDoneDate 落在本月（与周报同源）；
+        //     · 未完成但本月有排程：作为「计划中」单列，不混进完成数。
+        const _inMonth = function(d) { return d && d >= monthStartStr && d <= monthEndStr; };
+        const doneMonthTasks = allTasks.filter(function(t) {
+            if (!t.completed) return false;
+            return _inMonth(effectiveDoneDate(t));
+        });
+        // 本月有计划但尚未完成的（按排程区间与本月有交集）
+        const plannedMonthTasks = allTasks.filter(function(t) {
+            if (t.completed) return false;
+            const sd = String(t.startDate || t.planDate || t.dueDate || '').slice(0, 10);
+            const ed = String(t.endDate || t.dueDate || t.planDate || t.startDate || '').slice(0, 10);
+            if (!sd && !ed) return false;
+            const a = sd || ed, b = ed || sd;
+            return !(b < monthStartStr || a > monthEndStr);
         });
         // 【v21.54】本月内完成的项目节点也计入本月工作
         const monthNodes = [];
@@ -14281,20 +14355,28 @@ function generateReportContent(type, fieldName) {
             p.nodes.forEach((n, idx) => {
                 if (n.status !== 'done' || !n.completedDate) return;
                 if (n.completedDate < monthStartStr || n.completedDate > monthEndStr) return;
-                const hasTask = monthTasks.some(t => t.projectId === p.id && t.nodeIndex === idx);
+                const hasTask = doneMonthTasks.some(t => t.projectId === p.id && t.nodeIndex === idx);
                 if (!hasTask) monthNodes.push({ p, n });
             });
         });
-        if (monthTasks.length === 0 && monthNodes.length === 0) return '本月暂无任务记录。';
-        const doneMonth = monthTasks.filter(t => t.completed).length + monthNodes.length;
-        const taskList = monthTasks.map(t => `• ${t.title}${t.completed ? '✅' : '⏳'}`).join('\n');
+        if (doneMonthTasks.length === 0 && plannedMonthTasks.length === 0 && monthNodes.length === 0) return '本月暂无任务记录。';
+        const doneCount = doneMonthTasks.length + monthNodes.length;
+        const taskList = doneMonthTasks.map(t => `• ${t.title} ✅`).join('\n');
         const nodeList = monthNodes.map(({ p, n }) => {
             const tpl = appData.templates.find(t => t.id === p.templateId);
             return `• ${p.company} - ${tpl ? tpl.name : '未知类型'} - ${n.name} ✅`;
         }).join('\n');
-        const allList = [taskList, nodeList].filter(Boolean).join('\n');
-        const totalCount = monthTasks.length + monthNodes.length;
-        return `本月（${monthStartStr} ~ ${monthEndStr}）共 ${totalCount} 个工作项，已完成 ${doneMonth} 个。\n${allList}`;
+        const doneList = [taskList, nodeList].filter(Boolean).join('\n');
+        const planList = plannedMonthTasks.map(t => `• ${t.title} ⏳`).join('\n');
+        // 【v22.87/P2-1】给出完成率：本月计划 = 本月完成 + 本月仍未完成
+        const planCount = doneCount + plannedMonthTasks.length;
+        const rate = planCount ? Math.round(doneCount * 100 / planCount) : 0;
+        let out = `本月（${monthStartStr} ~ ${monthEndStr}）完成 ${doneCount} 个`;
+        if (planCount) out += `，本月计划 ${planCount} 个，完成率 ${rate}%`;
+        out += '。';
+        if (doneList) out += '\n【本月完成】\n' + doneList;
+        if (planList) out += '\n【本月计划中】\n' + planList;
+        return out;
     }
 
     // ---- 下月计划 ----
