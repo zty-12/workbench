@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.82">
+    <meta name="app-version" content="22.83">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -1847,6 +1847,9 @@ function wbSpanKindSet(tid, kind) {
         if (t) t.spanKind = kind;
     } else {
         delete WB_SPAN_KINDS.tasks[k];
+        // 【v22.83】同步清本地镜像，否则「自动」移除登记后仍被 t.spanKind 读回旧值
+        const _t = (appData.tasks || []).find(x => x && String(x.id) === k);
+        if (_t) delete _t.spanKind;
     }
     WB_SPAN_KINDS.updatedAt = Date.now();
     try { localStorage.setItem(SPAN_KINDS_KEY, JSON.stringify(WB_SPAN_KINDS)); } catch (e) {}
@@ -6761,6 +6764,17 @@ function renderHome(mc) {
             </div>
           `;
 
+        // 【v22.83】开工提醒：首页直接看到收件箱还有多少条待安排，
+        //   长期任务卡住时可从这里一键去挑小任务排进今天。纯本地读，零新增请求。
+        const _inboxPending = (function() {
+            try { return filterTombstoned(loadInbox()) || []; } catch (e) { return []; }
+        })();
+        const _inboxRemindHtml = _inboxPending.length ? `
+            <div class="inbox-remind-bar" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:8px 12px;margin-bottom:10px;border-radius:10px;background:#fffbeb;border:1px solid #fde68a;font-size:12.5px;color:#92400e;">
+              <span>📥 收件箱还有 <b>${_inboxPending.length}</b> 条待安排</span>
+              <span style="color:#b45309;">${_inboxPending.slice(0, 3).map(function(x){ return esc(String(x.title || '').slice(0, 18)); }).join(' · ')}${_inboxPending.length > 3 ? ' …' : ''}</span>
+              <button class="btn btn-xs" style="margin-left:auto;" onclick="navigateTo('inbox')" title="去收件箱挑小任务排进今天">去挑一挑 →</button>
+            </div>` : '';
         const _S = wbHomeCalc();
         mc.innerHTML = `
             <div class="home-hero">
@@ -6811,6 +6825,7 @@ function renderHome(mc) {
               <div class="card-header"><h3>📝 今日待办</h3>
                 <span class="tag" id="focusBadge"></span></div>
               <div id="focusHost" style="margin-bottom:8px;"></div>
+              ${_inboxRemindHtml}
               <div class="todo-list-wrap">${tasks.map(t => `<div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid #f1f5f9;"><input type="checkbox" ${t.completed?'checked':''} onchange="toggleTask('${t.id}',this.checked)"><span style="flex:1;">${esc(t.title)}</span><span style="font-size:10px;color:#94a3b8;">${t.dueDate||''}</span><button class="btn btn-xs" onclick="toggleTodayFocus(&quot;${t.id}&quot;)" title="加入/移出今日推进">${loadTodayFocus().ids.indexOf(String(t.id))>=0?'★':'☆'}</button><button class="btn btn-xs btn-ghost" onclick="editTask('${t.id}')">✎</button><button class="btn btn-xs btn-ghost" onclick="deleteTask('${t.id}')">✕</button></div>`).join('') || '<div class="empty-state">暂无待办</div>'}</div>
               <div class="todo-quickbar" style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;align-items:center;">
                 <select id="todoProj" style="padding:6px 12px;border-radius:30px;border:1px solid #e2e8f0;font-size:13px;background:#fff;"><option value="">通用</option>${active.map(p => `<option value="${p.id}">${esc(p.company)}-${esc(getTplName(p.templateId))}</option>`).join('')}</select>
@@ -7568,6 +7583,10 @@ function deletePlansForTask(tid) {
             const doneDate = String(t.completedDate || '').slice(0, 10);
             // 【v22.67】时段回显：读该任务已保存的时段偏好（am/pm），无则 auto（全天）
             const slotCur = wbSlotPrefOf(t.id) || 'auto';
+            // 【v22.83】显式跨度回显：range 是 v22.81 自动推断写入 → 视作「自动」；
+            //   只有 once（仅今天）/ daily（长期每天）是用户显式选择
+            const _sk = wbSpanKindOf(t.id) || 'auto';
+            const spanCur = (_sk === 'range') ? 'auto' : _sk;
             const statusHtml = t.completed
                 ? '<span class="tag" style="background:#DCFCE7;color:#166534;">已完成</span>'
                 : '<span class="tag" style="background:#F1F5F9;color:#475569;">待办</span>';
@@ -7583,6 +7602,12 @@ function deletePlansForTask(tid) {
                 + '<option value="am"' + (slotCur === 'am' ? ' selected' : '') + '>上午</option>'
                 + '<option value="pm"' + (slotCur === 'pm' ? ' selected' : '') + '>下午</option></select>'
                 + '<div style="font-size:11px;color:#94a3b8;margin-top:4px;">选“全天”只改日期、时段保持当前；选“上午/下午”按所选时段重新分配</div></div>'
+                + '<div style="margin-bottom:12px;"><label style="font-size:12px;color:#64748b;display:block;margin-bottom:4px;">跨度</label>'
+                + '<select id="ettSpan" style="width:100%;padding:8px 12px;border-radius:8px;border:1px solid #e2e8f0;font-size:14px;">'
+                + '<option value="auto"' + (spanCur === 'auto' ? ' selected' : '') + '>自动（按起止日期推断）</option>'
+                + '<option value="once"' + (spanCur === 'once' ? ' selected' : '') + '>仅今天（只在开始日显示）</option>'
+                + '<option value="daily"' + (spanCur === 'daily' ? ' selected' : '') + '>长期每天（每天自动填充）</option></select>'
+                + '<div style="font-size:11px;color:#94a3b8;margin-top:4px;">“仅今天”不受截止日影响；“长期每天”即使单日也每天显示</div></div>'
                 + '<div style="margin-bottom:16px;"><label style="font-size:12px;color:#64748b;display:block;margin-bottom:4px;">完成日期</label>'
                 + '<input id="ettDone" type="date" value="' + esc(doneDate) + '" style="width:100%;padding:8px 12px;border-radius:8px;border:1px solid #e2e8f0;font-size:14px;">'
                 + '<div style="font-size:11px;color:#94a3b8;margin-top:4px;">留空表示清除完成日期（不影响完成状态；取消完成请用待办里的勾选）</div></div>'
@@ -7645,8 +7670,10 @@ function deletePlansForTask(tid) {
                 const jobs = [];
                 if (planChanged) jobs.push(syncPlanTimeForTask(t.id, nd, slotMode));
                 if (doneChanged) jobs.push(syncCompletedDateForTask(t.id, cd));
-                // 【v22.81/R16】编辑排程日期后重算显式跨度类型
-                wbSpanKindSet(t.id, (String(t.endDate || '') > nd) ? 'range' : 'once');
+                // 【v22.83】选「自动」即移除显式登记（回退日期推断）；
+                //   只有显式选「仅今天 / 长期每天」才写 once / daily
+                const spanMode = overlay.querySelector('#ettSpan').value;
+                wbSpanKindSet(t.id, (spanMode === 'once' || spanMode === 'daily') ? spanMode : null);
                 // 【v22.76/R5+D6】"全天(保持原样)"=真的保持：auto 时不删现有偏好。
                 //   原实现 auto=delete 会把下午任务打回上午（圣鼎 bug 的隐藏复现路径）。
                 //   只有明确选 am/pm 才写入对应格。
@@ -10324,6 +10351,7 @@ function renderSettlement(mc) {
                 source: 'inbox', // 【v22.50】归属统一由 owner 决定
                 origin: g('ib_origin_') || '',
                 dueDate: g('ib_due_') || '',
+                spanKind: g('ib_span_') || '',   // 【v22.83】'' = 自动推断 / once / daily
                 isHardDeadline: !!(hardEl && hardEl.checked),
                 nextAction: g('ib_next_') || '',
                 owner: g('ib_owner_') // 【v22.50】统一归属值
@@ -10340,6 +10368,7 @@ function renderSettlement(mc) {
             item.source = f.source;
             item.origin = f.origin;
             item.dueDate = f.dueDate;
+            item.spanKind = f.spanKind || null;   // 【v22.83】显式跨度偏好随收件箱项上云
             item.isHardDeadline = f.isHardDeadline;
             item.nextAction = f.nextAction;
             // 【v22.50】统一归属（空值也要写回，取消关联时才会生效）
@@ -10357,6 +10386,7 @@ function renderSettlement(mc) {
             set('ib_est_', f.est_min);
             set('ib_origin_', f.origin);
             set('ib_due_', f.dueDate);
+            set('ib_span_', f.spanKind || '');
             set('ib_next_', f.nextAction);
             const os = document.getElementById('ib_owner_' + id);
             if (os) os.value = ('owner' in f) ? f.owner : _inboxOwnerOf(f);
@@ -10430,8 +10460,8 @@ function renderSettlement(mc) {
                 return;
             }
             appData.tasks.push(_extra);
-            // 【v22.81/R16】填了未来截止日 → 显式 range（长期）；否则 once（单日）
-            wbSpanKindSet(_extra.id, (due > start) ? 'range' : 'once');
+            // 【v22.83】显式跨度优先；未选则沿用自动推断（未来截止日=range，否则 once）
+            wbSpanKindSet(_extra.id, f.spanKind || ((due > start) ? 'range' : 'once'));
             markNewTask(appData.tasks[appData.tasks.length - 1]);
             saveData();
             syncSettlementsWithProjects();
@@ -10501,8 +10531,9 @@ function renderSettlement(mc) {
                     return;
                 }
                 appData.tasks.push(_newTask);
-                // 【v22.81/R16】显式跨度类型；转入安排本身写 task_plans，不参与长期自动填充
-                wbSpanKindSet(_newTask.id, (dueDate && dueDate > _day0) ? 'range' : 'once');
+                // 【v22.83】显式跨度优先；转入安排本身写 task_plans，不参与长期自动填充
+                const _ibSpan = (function(){ try { return _collectInboxFields(id).spanKind || ''; } catch(e){ return ''; } })();
+                wbSpanKindSet(_newTask.id, _ibSpan || ((dueDate && dueDate > _day0) ? 'range' : 'once'));
                 markNewTask(_newTask);   // 【v22.56】登记本机新建，上传成功前不会被拉取抹掉
                 saveData();
             } catch (e) {
@@ -10618,6 +10649,12 @@ function renderSettlement(mc) {
                 + '<input class="form-input ib-est" type="number" min="5" max="6000" step="5" id="ib_est_' + id + '" value="' + (x.est_min || 60) + '" title="估时(分钟)">'
                 + '<input class="form-input ib-origin" id="ib_origin_' + id + '" value="' + esc(origin) + '" placeholder="来源" title="谁给的：电话/微信/邮件/会议/现场" style="max-width:92px;">'
                 + '<input class="form-input ib-due" type="date" id="ib_due_' + id + '" value="' + esc(due) + '" title="截止日期">'
+                // 【v22.83】显式跨度：自动（按截止日推断）/ 仅今天 / 长期每天；存收件箱项 spanKind
+                + '<select class="form-input ib-span" id="ib_span_' + id + '" style="max-width:98px;" title="跨度：自动按截止日推断 / 仅今天 / 长期每天">'
+                + '<option value=""' + (x.spanKind ? '' : ' selected') + '>跨度:自动</option>'
+                + '<option value="once"' + (x.spanKind === 'once' ? ' selected' : '') + '>仅今天</option>'
+                + '<option value="daily"' + (x.spanKind === 'daily' ? ' selected' : '') + '>长期每天</option>'
+                + '</select>'
                 + '<label class="ib-hard" title="硬截止：必须按期完成"><input type="checkbox" id="ib_hard_' + id + '"' + hard + '> 硬</label>'
                 + '<input class="form-input ib-next" id="ib_next_' + id + '" value="' + esc(next) + '" placeholder="下一步（等谁/等什么）" title="下一步动作；等资料时写「等XX，预计X月X日」">'
                 + '<button class="btn btn-xs btn-ghost" onclick="saveInboxFields(\'' + id + '\')" title="保存这一行的修改（不转入安排）">保存</button>'
@@ -11280,8 +11317,9 @@ function renderSettlement(mc) {
                 <div class="card">
                   <div class="card-header"><h3>📋 待转入任务</h3><span class="tag">${arr.length} 条</span></div>
                   <div style="font-size:12px;color:var(--text-secondary,#64748b);margin-bottom:10px;">
-                    可直接改任务名 / 关联项目 / 积分 / 估时 / 来源 / 截止 / 硬节点 / 下一步；
-                    改完点「保存」先存下来，或直接点「转入安排」写入今日安排（桌面端同步可见）。
+                    记的时候不必填起止日期；早上开工时在这里挑小任务，点「转入安排」即排进今天（桌面端同步可见）。
+                    跨度可选「自动 / 仅今天 / 长期每天」：自动按截止日推断，想只排今天即使填了未来截止日也选「仅今天」。
+                    可直接改任务名 / 关联项目 / 积分 / 估时 / 来源 / 截止 / 跨度 / 硬节点 / 下一步；改完点「保存」先存下来。
                     模板外的额外节点（如环评修改第二轮）选「附加到项目」后点「转为附加任务」，不会改动模板节点、也不计入进度。
                   </div>
                   <div id="inboxLocalHost">${arr.length ? '<div class="ui22-inbox-list">' + arr.map(inboxRowHtml).join('') + '</div>' : '<div class="empty-state">收件箱是空的，先记几个碎片任务吧</div>'}</div>
