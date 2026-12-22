@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.85">
+    <meta name="app-version" content="22.86">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -2056,6 +2056,31 @@ function _timerRec(tid) {
     const k = String(tid);
     if (!WB_TIMER.tasks[k]) WB_TIMER.tasks[k] = { runs: [], actualMin: 0, actualStartDate: null };
     return WB_TIMER.tasks[k];
+}
+// 【v22.86】取某任务在指定日期（YYYY-MM-DD，本地时区）的净专注分钟。
+//   为什么需要：收工复盘里「今日完成」原来要手填，而计时器已经精确记录了每段，
+//   重复手填既麻烦又容易忘。这里按 run 的开始日归到当天，与跨天收尾口径一致
+//   （wbTimerRollover 会把跨天段截在 23:59:59，所以按 s 的日期归日不会跨错）。
+//   当前正在计时的 active 段若属于该任务且开始日等于 day，也实时计入。
+function wbTimerMinOnDay(tid, day) {
+    try {
+        const ds = String(day || '').slice(0, 10);
+        if (!ds) return 0;
+        const rec = (WB_TIMER.tasks || {})[String(tid)] || {};
+        let ms = 0;
+        (rec.runs || []).forEach(function(r) {
+            if (!r || !r.s || !r.e) return;
+            if (String(r.s).slice(0, 10) !== ds) return;
+            const d = new Date(r.e) - new Date(r.s);
+            if (d > 0) ms += d;
+        });
+        const a = WB_TIMER.active;
+        if (a && String(a.taskId) === String(tid) && a.startedAt && String(a.startedAt).slice(0, 10) === ds) {
+            const d = Date.now() - new Date(a.startedAt).getTime();
+            if (d > 0) ms += d;
+        }
+        return Math.round(ms / 60000);
+    } catch (e) { return 0; }
 }
 function wbTimerSettle(tid, endIso) {
     // 【v22.80/R29】收尾指定任务所有未闭合的 run（原来只收尾最后一段，
@@ -10264,8 +10289,11 @@ function renderSettlement(mc) {
             });
             const items = Object.keys(merged).map(function(tid) {
                 const x = merged[tid];
+                // 【v22.86】自动带出计时器净专注时长，作为「今日完成」默认值；
+                //   排程分钟只作上限提示，不再是必填依据。
+                const _timerMin = (typeof wbTimerMinOnDay === 'function') ? wbTimerMinOnDay(x.task.id || tid, ds) : 0;
                 return {
-                    task: x.task, min: x.am + x.pm,
+                    task: x.task, min: x.am + x.pm, timerMin: _timerMin,
                     slotText: '上午 ' + x.am + '分 / 下午 ' + x.pm + '分',
                     rec: longProgressOf(tid, ds),
                 };
@@ -10273,21 +10301,35 @@ function renderSettlement(mc) {
             if (!items.length) { showAlert('今天没有自动排入的长期任务（或已全部完成）。'); return; }
             const rows = items.map(function(it, i) {
                 const r = it.rec || {};
+                // 【v22.86】「今日完成」优先用计时器实测值；没有计时才回落到排程分钟。
+                //   累计进度改为可留空：长期任务前期本来估不准，强制填 0 会让日志显得没干活。
+                const _autoMin = (it.timerMin && it.timerMin > 0) ? it.timerMin : (r.min || 0);
+                const _autoTag = (it.timerMin && it.timerMin > 0)
+                    ? '<span style="font-weight:400;color:#10b981;font-size:11px;margin-left:6px;">⏱ 计时实测</span>'
+                    : '<span style="font-weight:400;color:#94a3b8;font-size:11px;margin-left:6px;">（无计时，按排程）</span>';
                 return '<div style="padding:9px 0;border-bottom:1px solid rgba(148,163,184,.18)">'
                     + '<div style="font-size:13px;font-weight:600;margin-bottom:6px;">' + esc(it.task.title || '（无标题）')
+                    + _autoTag
                     + '<span style="font-weight:400;color:#94a3b8;font-size:11px;margin-left:8px;">'
                     + esc(it.slotText) + '</span></div>'
-                    + '<div style="display:flex;gap:16px;flex-wrap:wrap;font-size:12px;color:var(--text-secondary);">'
-                    + '<label>今日完成 <input type="number" min="0" max="' + it.min + '" id="lpMin' + i
-                    + '" value="' + (r.min || 0) + '" style="width:72px;"> 分</label>'
+                    + '<div style="display:flex;gap:16px;flex-wrap:wrap;font-size:12px;color:var(--text-secondary);align-items:center;">'
+                    + '<label>今日投入 <input type="number" min="0" max="1440" id="lpMin' + i
+                    + '" value="' + _autoMin + '" style="width:72px;"> 分</label>'
                     + '<label>累计进度 <input type="number" min="0" max="100" id="lpPct' + i
-                    + '" value="' + (r.pct || 0) + '" style="width:64px;"> %</label>'
-                    + '</div></div>';
+                    + '" value="' + (r.pct === null || r.pct === undefined || r.pct === '' ? '' : r.pct)
+                    + '" placeholder="可留空" style="width:64px;"> %</label>'
+                    + '</div>'
+                    + '<div style="margin-top:6px;"><input type="text" id="lpNote' + i + '" value="'
+                    + esc(r.note || '') + '" placeholder="今日进展（可选，例：改完第 3 章、补齐附件）"'
+                    + ' style="width:100%;padding:6px 10px;border-radius:8px;border:1px solid #e2e8f0;font-size:12px;"></div>'
+                    + '</div>';
             }).join('');
             const html = '<div class="modal" style="max-width:560px;">'
                 + '<button class="close-btn" onclick="closeModal()">✕</button>'
                 + '<h3 style="font-size:16px;margin-bottom:8px;">📝 长期任务 · 今日完成度（' + esc(ds) + '）</h3>'
-                + '<p style="font-size:12px;color:#6c7a94;margin-bottom:8px;">每天下班前逐条填今日完成分钟与累计进度；'
+                + '<p style="font-size:12px;color:#6c7a94;margin-bottom:8px;">'
+                + '「今日投入」已按计时器自动填好，改一下即可；'
+                + '<b>累计进度可留空</b>——长期任务前期估不准很正常，留空就只记投入时长与进展描述。'
                 + '记录写入工作日志，不占用时段安排，任务未完成时每个工作日仍会自动排入。</p>'
                 + '<div style="max-height:46vh;overflow-y:auto;">' + rows + '</div>'
                 + '<div style="margin-top:12px;display:flex;gap:8px;justify-content:flex-end;">'
@@ -10298,21 +10340,29 @@ function renderSettlement(mc) {
                 const patch = {}, lines = [];
                 items.forEach(function(it, i) {
                     const mn = Math.max(0, parseInt(document.getElementById('lpMin' + i).value, 10) || 0);
-                    const pc = Math.max(0, Math.min(100, parseInt(document.getElementById('lpPct' + i).value, 10) || 0));
-                    if (!mn && !pc) return;
+                    // 【v22.86】累计进度可留空：留空存 null（而不是 0），
+                    //   日志里就不显示"0%"，避免长期任务前期看着像没进展。
+                    const _pctRaw = String(document.getElementById('lpPct' + i).value || '').trim();
+                    const pc = _pctRaw === '' ? null : Math.max(0, Math.min(100, parseInt(_pctRaw, 10) || 0));
+                    const note = String(document.getElementById('lpNote' + i).value || '').trim();
+                    if (!mn && pc === null && !note) return;
                     const tid = String(it.task.id || it.task.title || '');
                     if (!tid) return;
                     patch[tid] = patch[tid] || {};
-                    patch[tid][ds] = { min: mn, pct: pc, at: new Date().toISOString() };
-                    // 【v22.51】带项目名 + 完成进度，与手写"当前进度X%"日志格式一致
+                    patch[tid][ds] = { min: mn, pct: pc, note: note, at: new Date().toISOString() };
+                    // 【v22.86】日志以「今日投入时长」为主，进度与进展描述作补充：
+                    //   长期任务前期估不准总量，投入时长才是当天真实产出的可靠证据。
                     const _pid = it.task.projectId;
                     const _proj = _pid ? (appData.projects || []).find(function(pr) { return String(pr.id) === String(_pid); }) : null;
                     const _label = _proj ? (_proj.company + ' - ' + (it.task.title || '')) : (it.task.title || '');
-                    lines.push(_label + ' ' + mn + '分，完成进度 ' + pc + '%');
+                    let _seg = _label + ' 投入 ' + wbFmtMin(mn);
+                    if (pc !== null) _seg += '，累计 ' + pc + '%';
+                    if (note) _seg += '｜' + note;
+                    lines.push(_seg);
                 });
-                if (!lines.length) { showToast('请至少填写一项完成度'); return; }
+                if (!lines.length) { showToast('请至少填写一项（投入时长 / 进度 / 进展）'); return; }
                 saveLongProgress(patch);
-                commitWorkLog(null, '长期任务完成度（' + ds + '）：' + lines.join('；'), ds, 'review');
+                commitWorkLog(null, '长期任务进展（' + ds + '）：' + lines.join('；'), ds, 'review');
                 closeModal();
                 showToast('✅ 完成度已保存并留痕');
                 if (typeof _slotsRender === 'function') _slotsRender(true);
@@ -10539,7 +10589,11 @@ function renderSettlement(mc) {
             //   日历便只画一次（不会被"长期任务自动填充"再画一条长条）。
             let _newTask = null;
             try {
-                const _pid = (_owner.indexOf('extra:') === 0) ? _owner.slice(6) : (item.projectId || null);
+                // 【v22.86】proj:<id> 也要落成 projectId，否则"关联到项目"只是写进 source 字符串，
+                //   任务分配页/今日待办按 projectId 过滤时看不到归属。
+                const _pid = (_owner.indexOf('extra:') === 0) ? _owner.slice(6)
+                           : (_owner.indexOf('proj:') === 0) ? (_owner.slice(5) || null)
+                           : (item.projectId || null);
                 const _now = new Date();
                 const _day0 = fmtLocal(_now);
                 _newTask = {
@@ -10814,8 +10868,17 @@ function renderSettlement(mc) {
             // 【v22.32】新增 proj: 前缀：表示"项目级归属、不挂具体节点"。
             //   有些事（如备案）并非每个项目都有、不值得建节点，
             //   但仍需标明属于哪个项目。于是用 proj:可扬 - 环评 这种形式。
+            // 【v22.86】proj: 后面改为存 projectId（稳定），显示时还原成"公司 - 模板"。
             const m = s.match(/^(node|task|proj):(.*)$/);
-            return m ? (m[2] || '') : '';
+            if (!m) return '';
+            const kind = m[1], val = m[2] || '';
+            if (kind === 'proj' && val && !val.includes(' - ')) {
+                const p = (appData.projects || []).find(function(x) { return String(x.id) === String(val); });
+                if (p) {
+                    return [p.company, getTplName(p.templateId)].filter(Boolean).join(' - ') || val;
+                }
+            }
+            return val;
         }
         function _deskProjectKind(t) {
             const s = String(t && t.source || '');
@@ -10841,30 +10904,25 @@ function renderSettlement(mc) {
                 h += '<option value="' + esc(val) + '"' + (cur === val ? ' selected' : '') + '>📎 ' + esc(label) + '</option>';
             });
             h += '</optgroup>';
-            // 组2：关联到项目节点/任务（计入模板进度）
-            const nodeOpts = [], taskOpts = [];
+            // 组2：关联到项目（计入模板进度）
+            // 【v22.86】按用户要求简化为「只关联项目」：
+            //   原实现列出每个项目的全部未完成节点 + 所有未完成任务，选项多到几十条，
+            //   选起来困难且容易误选到具体节点。收件箱的碎片任务只需要知道"属于哪个项目"，
+            //   具体挂哪个节点由项目看板去维护。
+            //   编码改用 proj:<projectId>（稳定，改项目名不会断关联）；
+            //   历史 node:/task: 值仍然原样保留并回显，保存时不丢失。
             (appData.projects || []).forEach(function(p) {
                 if (p.status === 'archived' || p.status === 'shelved' || p.status === 'terminated') return;
-                const prefix = [p.company, getTplName(p.templateId)].filter(Boolean).join(' - ') || '未命名项目';
-                (p.nodes || []).forEach(function(n) {
-                    const nm = n && n.name || '';
-                    if (!nm || n.status === 'done') return;
-                    nodeOpts.push('node:' + prefix + ' - ' + nm);
-                });
+                const label = [p.company, getTplName(p.templateId)].filter(Boolean).join(' - ') || '未命名项目';
+                const val = 'proj:' + p.id;
+                h += '<option value="' + esc(val) + '"' + (cur === val ? ' selected' : '') + '>📁 ' + esc(label) + '</option>';
             });
-            (appData.tasks || []).forEach(function(t) {
-                if (t && !t.completed && t.title) taskOpts.push('task:' + String(t.title));
-            });
-            const seen = {};
-            const add = function(val) {
-                if (!val || seen[val]) return;
-                seen[val] = 1;
-                h += '<option value="' + esc(val) + '"' + (cur === val ? ' selected' : '') + '>' + esc(val.slice(val.indexOf(':') + 1)) + '</option>';
-            };
-            if (cur && cur.indexOf('extra:') !== 0) add(cur); // 历史值保留
-            h += '<optgroup label="关联节点/任务（计入模板进度）">';
-            nodeOpts.forEach(add); taskOpts.forEach(add);
-            h += '</optgroup>';
+            // 历史 node:/task: 值保留回显，避免打开下拉再保存时把归属清空
+            if (cur && cur.indexOf('extra:') !== 0 && cur.indexOf('proj:') !== 0) {
+                h += '<optgroup label="（历史关联，建议改为按项目关联）">';
+                h += '<option value="' + esc(cur) + '" selected>' + esc(cur.slice(cur.indexOf(':') + 1)) + '</option>';
+                h += '</optgroup>';
+            }
             return h;
         }
         // 从收件箱项读取统一归属值（兼容历史数据：老 source + 老 projectId/kind）
@@ -10899,33 +10957,25 @@ function renderSettlement(mc) {
             return html;
         }
         function _deskProjectOptions(curVal, curKind) {
-            const nodeOpts = [], taskOpts = [];
+            // 【v22.86】按用户要求简化为「只关联项目」：不再列模板节点与任务。
+            //   桌面看板新建的碎片任务只需要标出属于哪个项目；
+            //   具体挂哪个节点由项目看板维护，避免下拉长达几十项。
+            let html = '<option value="">（不关联）</option>';
+            let _hit = false;
             (appData.projects || []).forEach(function(p) {
                 if (p.status === 'archived' || p.status === 'shelved' || p.status === 'terminated') return;
-                const prefix = [p.company, getTplName(p.templateId)].filter(Boolean).join(' - ') || '未命名项目';
-                (p.nodes || []).forEach(function(n) {
-                    const nm = n && n.name || '';
-                    if (!nm) return;
-                    if (n.status === 'done') return;
-                    nodeOpts.push(prefix + ' - ' + nm);
-                });
+                const label = [p.company, getTplName(p.templateId)].filter(Boolean).join(' - ') || '未命名项目';
+                const val = 'proj:' + p.id;
+                // 历史 node:/task: 的 curVal 是"名称"而非 id，用名称比较兼容
+                const sel = (curKind === 'proj' && String(curVal) === String(p.id)) ? ' selected' : '';
+                if (sel) _hit = true;
+                html += '<option value="' + esc(val) + '"' + sel + '>📁 ' + esc(label) + '</option>';
             });
-            (appData.tasks || []).forEach(function(t) {
-                if (t && !t.completed && t.title) taskOpts.push(String(t.title));
-            });
-            const seen = {};
-            let html = '<option value="">（不关联）</option>';
-            const add = function(kind, val) {
-                const key = kind + ':' + val;
-                if (!val || seen[key]) return;
-                seen[key] = 1;
-                const sel = (kind === curKind && val === curVal) ? ' selected' : '';
-                html += '<option value="' + esc(key) + '"' + sel + '>' + esc(val) + '</option>';
-            };
             // 历史值若不在当前清单里，先加进去避免保存时丢失
-            if (curVal) add(curKind || 'node', curVal);
-            nodeOpts.forEach(function(v) { add('node', v); });
-            taskOpts.forEach(function(v) { add('task', v); });
+            if (curVal && !_hit) {
+                const key = (curKind || 'node') + ':' + curVal;
+                html += '<option value="' + esc(key) + '" selected>' + esc(curVal) + '（历史）</option>';
+            }
             return html;
         }
         function _deskRowHtml(t) {
