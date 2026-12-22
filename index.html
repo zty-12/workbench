@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.84">
+    <meta name="app-version" content="22.85">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -4301,6 +4301,18 @@ function taskVisibleOn(t, date, view) {
     return { kind:kind, doneDate:done, start:sd, end:ed, planEnd:ed, slot:pref, singleDay:single };
 }
 
+// 【v22.84 / R24】任务来源徽标：节点任务（nodeIndex>=0）标「节点」，其余标「附加」。
+//   为什么需要：同一列表里既有从项目模板节点带出的任务、也有收件箱/插单来的附加任务，
+//   但两者行为不同（节点任务完成会推进项目进度、会自动带出下一节点；附加任务不会），
+//   没有标记时用户看不出差别。孤儿补建任务同样是 nodeIndex=-1，归入「附加」。
+function taskSourceBadge(t) {
+    if (!t) return '';
+    const isNode = (t.nodeIndex !== undefined && t.nodeIndex !== null && Number(t.nodeIndex) >= 0);
+    return '<span style="margin-left:6px;font-size:10px;padding:1px 5px;border-radius:4px;'
+        + 'background:var(--secondary);color:var(--muted-foreground);">'
+        + (isNode ? '节点' : '附加') + '</span>';
+}
+
 // 【v22.77 / R12】云端行 → 本地任务对象的统一映射。
 //   用途：reconcileTasksFromCloud 补回本地缺失的任务行时使用。
 //   字段与上传侧 mapTask 白名单对齐，并补上本地展示需要的派生字段，
@@ -6675,7 +6687,7 @@ function renderHome(mc) {
                     (t.dueDate || '');
                 return `<div class="todo-item ${t._tag === 'overdue' ? 'overdue' : ''}">
                     <div class="todo-check" onclick="toggleTaskComplete('${t.id}', this)" title="点击切换完成">✓</div>
-                    <div class="todo-title" onclick="navigateTo('tasks')" style="cursor:pointer" title="${esc(projName)}">${esc(t.title)}</div>
+                    <div class="todo-title" onclick="navigateTo('tasks')" style="cursor:pointer" title="${esc(projName)}">${esc(t.title)}${taskSourceBadge(t)}</div>
                     <div class="todo-date">${dateText}</div>
                 </div>`;
             }).join('') + (_moreCount > 0 ? `<div class="todo-empty" style="cursor:pointer;padding-top:6px" onclick="navigateTo('tasks')">+${_moreCount} 更多待办 →</div>` : '');
@@ -6839,7 +6851,7 @@ function renderHome(mc) {
                 <span class="tag" id="focusBadge"></span></div>
               <div id="focusHost" style="margin-bottom:8px;"></div>
               ${_inboxRemindHtml}
-              <div class="todo-list-wrap">${tasks.map(t => `<div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid #f1f5f9;"><input type="checkbox" ${t.completed?'checked':''} onchange="toggleTask('${t.id}',this.checked)"><span style="flex:1;">${esc(t.title)}</span><span style="font-size:10px;color:#94a3b8;">${t.dueDate||''}</span><button class="btn btn-xs" onclick="toggleTodayFocus(&quot;${t.id}&quot;)" title="加入/移出今日推进">${loadTodayFocus().ids.indexOf(String(t.id))>=0?'★':'☆'}</button><button class="btn btn-xs btn-ghost" onclick="editTask('${t.id}')">✎</button><button class="btn btn-xs btn-ghost" onclick="deleteTask('${t.id}')">✕</button></div>`).join('') || '<div class="empty-state">暂无待办</div>'}</div>
+              <div class="todo-list-wrap">${tasks.map(t => `<div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid #f1f5f9;"><input type="checkbox" ${t.completed?'checked':''} onchange="toggleTask('${t.id}',this.checked)"><span style="flex:1;">${esc(t.title)}${taskSourceBadge(t)}</span><span style="font-size:10px;color:#94a3b8;">${t.dueDate||''}</span><button class="btn btn-xs" onclick="toggleTodayFocus(&quot;${t.id}&quot;)" title="加入/移出今日推进">${loadTodayFocus().ids.indexOf(String(t.id))>=0?'★':'☆'}</button><button class="btn btn-xs btn-ghost" onclick="editTask('${t.id}')">✎</button><button class="btn btn-xs btn-ghost" onclick="deleteTask('${t.id}')">✕</button></div>`).join('') || '<div class="empty-state">暂无待办</div>'}</div>
               <div class="todo-quickbar" style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;align-items:center;">
                 <select id="todoProj" style="padding:6px 12px;border-radius:30px;border:1px solid #e2e8f0;font-size:13px;background:#fff;"><option value="">通用</option>${active.map(p => `<option value="${p.id}">${esc(p.company)}-${esc(getTplName(p.templateId))}</option>`).join('')}</select>
                 <input id="quickLog" placeholder="记录工作日志（不生成待办）" onkeydown="if(event.key==='Enter')quickLog()" style="flex:1;padding:6px 12px;border-radius:30px;border:1px solid #e2e8f0;font-size:13px;">
@@ -8894,7 +8906,7 @@ function renderProjects(mc) {
                           const _v = taskVisibleOn(t, null, 'assign');
                           const p = t.projectId ? appData.projects.find(pr=>pr.id===t.projectId) : null;
                           const pct = p ? getProgressPercent(p.nodes) : 0;
-                          return `<tr><td>${esc(t.title)}<span style="margin-left:6px;font-size:10px;padding:1px 5px;border-radius:4px;background:var(--secondary);color:var(--muted-foreground);">${t.nodeIndex >= 0 ? '节点' : '附加'}</span></td><td>${p ? esc(p.company)+'-'+esc(getTplName(p.templateId)) : '-'}</td><td><div class="progress-bar"><div class="progress-fill ${progressClass(pct)}" style="width:${pct}%;"></div></div></td><td>${t.weekLabel||t.monthLabel||'-'}</td><td>${wbTaskCellDate(t)}</td><td>${_v.kind==='done'?'<span style="color:#10b981;">✅完成</span>':'<span style="color:#94a3b8;">⏳待办</span>'}</td><td><button class="btn btn-xs" onclick="editTaskTime('${t.id}')" title="编辑任务时间">📅</button><button class="btn btn-xs" onclick="editTask('${t.id}')">✎</button><button class="btn btn-xs btn-ghost" onclick="deleteTask('${t.id}')">✕</button></td></tr>`;
+                          return `<tr><td>${esc(t.title)}${taskSourceBadge(t)}</td><td>${p ? esc(p.company)+'-'+esc(getTplName(p.templateId)) : '-'}</td><td><div class="progress-bar"><div class="progress-fill ${progressClass(pct)}" style="width:${pct}%;"></div></div></td><td>${t.weekLabel||t.monthLabel||'-'}</td><td>${wbTaskCellDate(t)}</td><td>${_v.kind==='done'?'<span style="color:#10b981;">✅完成</span>':'<span style="color:#94a3b8;">⏳待办</span>'}</td><td><button class="btn btn-xs" onclick="editTaskTime('${t.id}')" title="编辑任务时间">📅</button><button class="btn btn-xs" onclick="editTask('${t.id}')">✎</button><button class="btn btn-xs btn-ghost" onclick="deleteTask('${t.id}')">✕</button></td></tr>`;
                         }).join('')}</tbody>
                       </table>
                     </div>
@@ -12229,8 +12241,15 @@ function renderSettlement(mc) {
                     });
                 }
                 if (calFilterStatus !== 'all') {
+                    // 【v22.84/R23-收口】状态筛选也走统一判定 _v.kind，与渲染口径同源。
+                    //   原实现用 t.completed 直接比：目前两者同源（kind 由 completed 派生）结果一致，
+                    //   但一旦 kind 的判定加入 status_done 等兜底，筛选就会与渲染失配
+                    //   （筛"已完成"看不到刚完成的任务）。这里提前对齐，避免隐式耦合。
                     const isDone = calFilterStatus === 'done';
-                    filteredTasks = filteredTasks.filter(t => t.completed === isDone);
+                    filteredTasks = filteredTasks.filter(t => {
+                        const _f = taskVisibleOn(t, null, 'month');
+                        return _f && (_f.kind === 'done') === isDone;
+                    });
                 }
                 if (calFilterCompany) {
                     filteredTasks = filteredTasks.filter(t => {
