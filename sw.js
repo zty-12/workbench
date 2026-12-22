@@ -1,8 +1,8 @@
-// sw.js - v114 批次 5-7 收口（P2-P5 + R16/R20/R24/R26-R30）
+// sw.js - v115 显式 spanKind + 显示判定收尾（R16/R13/X8/R19）
 // v112 批次 2+3 上线：完成日口径统一、快照字段补齐、云端补回映射、
 // 幂等键、转入失败回滚、自动带出节点非单日。
 // 双层保险：SW 层（本文件）+ 页面首屏哨兵，都做完整性校验与 Range 自愈。
-const CACHE_NAME = 'workbench-v114';
+const CACHE_NAME = 'workbench-v115';
 const urlsToCache = ['manifest.json'];  // 不再缓存首页，避免缓存到截断副本
 const END_MARK = '<!--' + 'WB-END-OF-FILE' + '-->';
 const CHUNK = 65536;
