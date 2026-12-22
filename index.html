@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.81">
+    <meta name="app-version" content="22.82">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -3205,8 +3205,9 @@ async function mergeCloudStateBeforeUpload() {
                         planDate: r.plan_date || null,
                         startDate: r.plan_date || null,
                         endDate: r.plan_date || null,
-                        // 完成日只信云端真实时间戳，绝不用「今天」臆造（铁律）
-                        completedDate: done ? (r.updated_at ? fmtLocal(new Date(r.updated_at)) : null) : null,
+                        // 【v22.82/G5】task_plans.updated_at 是「记录最后被写时间」，改标题/改期都会污染
+                        //   完成日；孤儿补建不再用它臆造 completedDate，留空由 effectiveDoneDate 按 D1 兜底链推导。
+                        completedDate: null,
                         est_min: r.est_min || 0
                     };
                     appData.tasks.push(t);
@@ -4239,6 +4240,49 @@ function effectiveDoneDate(t) {
     if (cd) return cd;
     return s(t.dueDate || t.due_date || t.endDate || t.end_date ||
              t.planDate || t.plan_date || t.startDate || t.start_date);
+}
+
+// 【v22.82 / R23】四视图单一显示判定（月视图 / 周时段网格 / 任务分配页 / 今日待办）。
+//   WB_UNIFIED_VISIBILITY 是灰度开关：改 false 即回退 v22.81 的四套旧判定，便于回滚。
+//   统一口径：完成态取 t.completed；完成日一律走 effectiveDoneDate（D1）；
+//   单日/长期走 wbTaskIsSingleDay（R16 显式 spanKind 优先）；时段偏好走 wbSlotPrefOf（D6）。
+let WB_UNIFIED_VISIBILITY = true;   // 灰度开关：false 即回退 v22.81 各视图旧判定
+function taskVisibleOn(t, date, view) {
+    if (!t) return null;
+    const s = x => String(x == null ? '' : x).slice(0, 10);
+    const done = effectiveDoneDate(t);
+    const sd = s(t.startDate || t.planDate || t.dueDate);
+    const ed = s(t.endDate || t.dueDate || sd);
+    const pref = (typeof wbSlotPrefOf === 'function') ? (wbSlotPrefOf(t.id) || 'am') : 'am';
+    const single = (typeof wbTaskIsSingleDay === 'function')
+        ? wbTaskIsSingleDay(t) : (!t.endDate || s(t.endDate) === sd);
+    const kind = t.completed ? 'done' : 'plan';
+    const ds = date ? s(date) : '';
+    if (!WB_UNIFIED_VISIBILITY) {
+        // 开关关闭：回到 v22.81 各视图旧口径（月视图只读 completedDate、列表只读 t.completed）
+        if (view === 'week') {
+            if (kind === 'done') return (ds && done === ds) ? { kind:'done', doneDate:done, slot:pref, singleDay:single } : null;
+            if (!sd || (ds && (sd > ds || (single && sd < ds)))) return null;
+            return { kind:'plan', doneDate:'', start:sd, end:ed, planEnd:ed, slot:pref, singleDay:single };
+        }
+        const cd0 = s(t.completedDate);
+        const end0 = (kind === 'done' && cd0 && cd0 < ed) ? cd0 : ed;
+        return { kind:kind, doneDate:cd0, start:sd, end:end0, planEnd:ed, slot:pref, singleDay:single };
+    }
+    // 统一判定：
+    if (view === 'week') {
+        if (kind === 'done') return (ds && done === ds) ? { kind:'done', doneDate:done, slot:pref, singleDay:single } : null;
+        if (!sd || (ds && (sd > ds || (single && sd < ds)))) return null;
+        return { kind:'plan', doneDate:'', start:sd, end:ed, planEnd:ed, slot:pref, singleDay:single };
+    }
+    if (view === 'month') {
+        if (!sd) return null;
+        // 完成态最多画到完成日；planEnd 保留原计划结束日，供「补做跨日完成」标条判定
+        const end = (kind === 'done' && done && done < ed) ? done : ed;
+        return { kind:kind, doneDate:done, start:sd, end:end, planEnd:ed, slot:pref, singleDay:single };
+    }
+    // 'assign' / 'today'：列表型视图，不做日期过滤，仅统一完成态与完成日
+    return { kind:kind, doneDate:done, start:sd, end:ed, planEnd:ed, slot:pref, singleDay:single };
 }
 
 // 【v22.77 / R12】云端行 → 本地任务对象的统一映射。
@@ -6652,7 +6696,8 @@ function renderHome(mc) {
         //     ② 今天到期/今天排程/已逾期 的任务
         //     ③ 其余未完成任务（保留可见，但标注日期，避免「以前的待办突然消失」）
         //   不变的是：列表内容 = 未完成任务全集（不隐藏任何东西），只调整顺序与标注。
-        const _allOpen = appData.tasks.filter(t => !t.completed);
+        // 【v22.82/R23】统一走 taskVisibleOn('today') 取完成态（开关可控回退）
+        const _allOpen = appData.tasks.filter(t => taskVisibleOn(t, null, 'today').kind === 'plan');
         const _todayStr = fmtLocal(new Date());
         const _focusIds = (function() {
             try { return (loadTodayFocus().ids || []).map(String); } catch (e) { return []; }
@@ -8802,9 +8847,11 @@ function renderProjects(mc) {
                       <div class="table-wrap m-cards" id="taskTableWrap">
                         <table><thead><tr><th>任务</th><th>项目</th><th>进度</th><th>时间段</th><th>日期</th><th>状态</th><th>操作</th></tr></thead>
                         <tbody>${[...appData.tasks].sort((a,b)=>{ if(a.completed!==b.completed) return a.completed?1:-1; const ta=a.startDate||a.dueDate||''; const tb=b.startDate||b.dueDate||''; return String(ta).localeCompare(String(tb)); }).map(t => {
+                          // 【v22.82/R23】统一走 taskVisibleOn('assign') 判定完成态
+                          const _v = taskVisibleOn(t, null, 'assign');
                           const p = t.projectId ? appData.projects.find(pr=>pr.id===t.projectId) : null;
                           const pct = p ? getProgressPercent(p.nodes) : 0;
-                          return `<tr><td>${esc(t.title)}<span style="margin-left:6px;font-size:10px;padding:1px 5px;border-radius:4px;background:var(--secondary);color:var(--muted-foreground);">${t.nodeIndex >= 0 ? '节点' : '附加'}</span></td><td>${p ? esc(p.company)+'-'+esc(getTplName(p.templateId)) : '-'}</td><td><div class="progress-bar"><div class="progress-fill ${progressClass(pct)}" style="width:${pct}%;"></div></div></td><td>${t.weekLabel||t.monthLabel||'-'}</td><td>${wbTaskCellDate(t)}</td><td>${t.completed?'<span style="color:#10b981;">✅完成</span>':'<span style="color:#94a3b8;">⏳待办</span>'}</td><td><button class="btn btn-xs" onclick="editTaskTime('${t.id}')" title="编辑任务时间">📅</button><button class="btn btn-xs" onclick="editTask('${t.id}')">✎</button><button class="btn btn-xs btn-ghost" onclick="deleteTask('${t.id}')">✕</button></td></tr>`;
+                          return `<tr><td>${esc(t.title)}<span style="margin-left:6px;font-size:10px;padding:1px 5px;border-radius:4px;background:var(--secondary);color:var(--muted-foreground);">${t.nodeIndex >= 0 ? '节点' : '附加'}</span></td><td>${p ? esc(p.company)+'-'+esc(getTplName(p.templateId)) : '-'}</td><td><div class="progress-bar"><div class="progress-fill ${progressClass(pct)}" style="width:${pct}%;"></div></div></td><td>${t.weekLabel||t.monthLabel||'-'}</td><td>${wbTaskCellDate(t)}</td><td>${_v.kind==='done'?'<span style="color:#10b981;">✅完成</span>':'<span style="color:#94a3b8;">⏳待办</span>'}</td><td><button class="btn btn-xs" onclick="editTaskTime('${t.id}')" title="编辑任务时间">📅</button><button class="btn btn-xs" onclick="editTask('${t.id}')">✎</button><button class="btn btn-xs btn-ghost" onclick="deleteTask('${t.id}')">✕</button></td></tr>`;
                         }).join('')}</tbody>
                       </table>
                     </div>
@@ -11786,9 +11833,10 @@ function renderSettlement(mc) {
                     if (t.id && inPlan[String(t.id)]) return;   // ① 已排程 → 不重复画
                     // 【v22.65/P0】灰条只画完成当天（旧逻辑按 [startDate,endDate] 铺满，
                     //   导致休假日/周末也显示完成条）。
-                    // 【v22.77/R10+X24】统一走 effectiveDoneDate：原实现 startDate 优先，
-                    //   与周报口径（dueDate 优先）不一致，同一条任务可能算进不同的周。
-                    const cd = effectiveDoneDate(t);
+                    // 【v22.82/R23】统一走 taskVisibleOn('week')，内部沿用 effectiveDoneDate（D1）
+                    const _v = taskVisibleOn(t, ds, 'week');
+                    if (!_v || _v.kind !== 'done') return;
+                    const cd = _v.doneDate;
                     if (!cd || cd !== ds) return;
                     // 休假日/周末当天不画完成条
                     // 【v22.66/P0-fix】wbIsWorkday 内部用 d.getFullYear()，必须传 Date 而非日期字符串；
@@ -11818,14 +11866,10 @@ function renderSettlement(mc) {
                 });
                 const out = [];
                 all.forEach(function(t) {
-                    if (t.completed) return;
-                    const sd = t.startDate || t.planDate || t.dueDate || '';
-                    if (!sd) return;
-                    if (sd.slice(0, 10) > ds) return;
-                    // 【v22.72 + v22.81/R16】单日任务不跨天自动填充：
-                    //   优先读显式 spanKind（once=单日 / range,daily=长期），无登记时回退
-                    //   end==start 猜测（向后兼容历史任务）。
-                    if (wbTaskIsSingleDay(t) && ds > sd.slice(0, 10)) return;
+                    // 【v22.82/R23】统一走 taskVisibleOn('week')：完成态、起算日与单日规则
+                    //   （v22.81/R16 显式 spanKind 优先）收口到同一判定，开关可控回退。
+                    const v = taskVisibleOn(t, ds, 'week');
+                    if (!v || v.kind !== 'plan') return;
                     // v22.18：删除 endDate 上限（原逻辑到 endDate 就停止 → 只排一天）
                     if (t.id && inPlan[String(t.id)]) return;
                     out.push(t);
@@ -12125,14 +12169,11 @@ function renderSettlement(mc) {
                 }
 
                 filteredTasks.forEach(t => {
-                    let startDate = t.startDate || t.planDate || t.dueDate;
-                    let endDate = t.endDate || t.dueDate || startDate;
-                    if (!startDate) return;
-                    if (t.completed) {
-                        // 已完成任务：最多显示到完成日；若缺失完成日则不截断（用原结束日）
-                        const compDate = t.completedDate;
-                        if (compDate && compDate < endDate) endDate = compDate;
-                    }
+                    // 【v22.82/R23】统一走 taskVisibleOn（完成截断已在判定内完成，开关可控回退）
+                    const _v = taskVisibleOn(t, null, 'month');
+                    if (!_v) return;
+                    let startDate = _v.start;
+                    let endDate = _v.end;
                     if (startDate > endDate) { [startDate, endDate] = [endDate, startDate]; }
                     const endMoment = moment(endDate).add(1, 'days');
 
@@ -12169,9 +12210,9 @@ function renderSettlement(mc) {
                     // 【v22.75】补做跨日完成：完成日晚于排期结束日时，在完成日补画一条「✓已完成」标记条。
                     //   原排期条(10号)保留不动；仅在 completedDate > endDate 时补画，避免与「提前完成」截断逻辑重复。
                     //   语义与周视图 _slotsDoneTasks 的完成当天灰条一致（乐亿达 12/10 排期、12/14 补做完成）。
-                    if (t.completed && t.completedDate) {
-                        const _cd = String(t.completedDate).slice(0, 10);
-                        const _doneAfter = _cd > endDate && _cd > startDate;
+                    if (t.completed && _v.doneDate) {
+                        const _cd = _v.doneDate;
+                        const _doneAfter = _cd > _v.planEnd && _cd > startDate;
                         if (_doneAfter && (typeof wbIsWorkday !== "function" || wbIsWorkday(parseLocal(_cd)))) {
                             events.push({
                                 id: t.id + '#done',
