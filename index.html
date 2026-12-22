@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.83">
+    <meta name="app-version" content="22.84">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -1968,12 +1968,25 @@ function wbTimerApply(obj) {
             const _nr = n.tasks[_k] || (n.tasks[_k] = { runs: [], actualMin: 0, actualStartDate: null });
             const _exists = (_nr.runs || []).some(function(r) { return r && r.s === _a.startedAt; });
             if (!_exists && !(n.active && String(n.active.taskId) === _k)) {
-                _nr.runs.push({ s: _a.startedAt, e: new Date().toISOString() });
+                // 【v22.84/R28-边界】收尾时间不得早于开始时间：
+                //   本地时钟与云端不同步、或 startedAt 在未来时，new Date() 可能 < s，
+                //   会造出 ms<0 的段（被 calcActualMin 丢弃 → 这段计时白丢）。
+                const _nowMs = Date.now();
+                const _sMs = new Date(_a.startedAt).getTime();
+                const _eIso = new Date(Math.max(_nowMs, (isFinite(_sMs) ? _sMs : _nowMs) + 1000)).toISOString();
+                _nr.runs.push({ s: _a.startedAt, e: _eIso });
                 _nr.actualMin = calcActualMin(_nr.runs);
                 if (_nr.runs.length && _nr.runs[0].s) _nr.actualStartDate = String(_nr.runs[0].s).slice(0, 10);
             }
         }
         WB_TIMER = n;
+        // 【v22.84/R28-边界】云端没有 active 时不抹掉本地 active：
+        //   整份替换会清掉「正在计时」状态，用户会看到计时突然停了，但云端并没有叫停。
+        //   本机仍持有 active 且该段已补进 runs（上面逻辑），说明是"对端拉取"而非"本机停止"，
+        //   保留本地 active 让计时继续；其时长由下一次 settle 正常结算。
+        if (!n.active && _a && _a.taskId && _a.startedAt) {
+            WB_TIMER.active = _a;
+        }
         try { localStorage.setItem(TIMER_STATE_KEY, JSON.stringify(WB_TIMER)); } catch (e) {}
         wbTimerMirrorToTasks();
     }
@@ -7046,8 +7059,11 @@ function renderHome(mc) {
             const v = Math.max(5, Math.min(6000, parseInt(val, 10) || 60));
             p.nodes[i].est_min = v;
             // 【v22.80/R27】含已完成任务，避免取消完成后估时停留在旧值
-            const t = appData.tasks.find(x => x.projectId === pid && x.nodeIndex === i);
-            if (t) { t.est_min = v; markModified(t); }
+            // 【v22.84/加固】改用 filter 遍历全部同节点任务：
+            //   历史重复数据下同一 (projectId,nodeIndex) 可能有多条，find 只同步第一条，
+            //   其余会停留在旧估时，导致排程分配不均。
+            appData.tasks.filter(function(x) { return x.projectId === pid && x.nodeIndex === i; })
+                .forEach(function(x) { x.est_min = v; markModified(x); });
             markProjectNodesEdited(p); markModified(p); saveData();
             showToast('⏱ 估时已保存为 ' + v + ' 分钟');
         }
@@ -11968,19 +11984,36 @@ function renderSettlement(mc) {
                         if (ests[i] > 0) { alloc[i]++; diff--; }
                     }
                 }
-                // 最少 30 分钟：从拿得最多的条目回收，保证总数不变
-                let need = 0;
-                alloc.forEach(function(v) { if (v < MIN_SEG) need += MIN_SEG - v; });
-                if (need > 0) {
-                    const order = longs.map(function(t, i) { return i; }).sort(function(a, b) { return alloc[b] - alloc[a]; });
-                    for (const i of order) {
-                        if (need <= 0) break;
-                        const spare = alloc[i] - MIN_SEG;
-                        if (spare <= 0) continue;
-                        const take = Math.min(spare, need);
-                        alloc[i] -= take; need -= take;
+                // 最少 30 分钟 + 总量严格守恒
+                // 【v22.84/R25-边界】原实现只做减法不回补，导致：
+                //   ① 小估时项被压到 <30（如 10/500 分 240 分钟 → [5,210]，5 分钟低于下限）；
+                //   ② 回收走的分钟没补到别处 → 总量 240 掉到 215，与"严格等于剩余容量"矛盾。
+                //   新做法：把低于 MIN_SEG 的项抬到 MIN_SEG，差额从"高于 MIN_SEG 的项"按富余比例扣回，
+                //   保证每项 >= MIN_SEG 且总和恒等于 left。
+                const _fixMinSeg = function() {
+                    let need = 0;
+                    alloc.forEach(function(v, i) { if (ests[i] > 0 && v < MIN_SEG) need += MIN_SEG - v; });
+                    if (need <= 0) return;
+                    // 从富余最多的项依次扣，直到补齐
+                    for (let guard = 0; need > 0 && guard < longs.length * 4; guard++) {
+                        let best = -1, bestSpare = 0;
+                        for (let i = 0; i < longs.length; i++) {
+                            const sp = alloc[i] - MIN_SEG;
+                            if (sp > bestSpare) { bestSpare = sp; best = i; }
+                        }
+                        if (best < 0) break;
+                        let take = Math.min(bestSpare, need);
+                        alloc[best] -= take; need -= take;
+                        // 立刻补给最缺的那一项
+                        for (let i = 0; i < longs.length && take > 0; i++) {
+                            if (ests[i] > 0 && alloc[i] < MIN_SEG) {
+                                const add = Math.min(MIN_SEG - alloc[i], take);
+                                alloc[i] += add; take -= add; need -= add;
+                            }
+                        }
                     }
-                }
+                };
+                _fixMinSeg();
                 alloc.forEach(function(min, i) { out.push({ t: longs[i], min: Math.max(0, min) }); });
                 return out;
             }
