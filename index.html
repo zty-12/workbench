@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.80">
+    <meta name="app-version" content="22.81">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -1793,6 +1793,74 @@ function wbSlotAvailable(d, slot) {
 var WB_SLOTS = { tasks: {}, updatedAt: 0 };
 var _slotsLoading = false;
 var TASK_SLOTS_KEY = 'wb_task_slots_v1';
+// 【v22.81 / R16】显式任务跨度类型 spanKind（once 单日 / range 多日 / daily 长期），
+//   落库 plan_settings.span_kinds（与 task_slots 同构、复用同一次查询，零新增周期请求）。
+//   显示层优先读它，无记录时回退旧 end==start 猜测，保证历史任务向后兼容。
+var WB_SPAN_KINDS = { tasks: {}, updatedAt: 0 };
+var SPAN_KINDS_KEY = 'wb_span_kinds_v1';
+function _spanKindsNormalize(o) {
+    o = o && typeof o === 'object' ? o : {};
+    const tasks = {};
+    const src = o.tasks && typeof o.tasks === 'object' ? o.tasks : {};
+    Object.keys(src).forEach(function(k) {
+        const v = String(src[k] || '');
+        if (v === 'once' || v === 'range' || v === 'daily') tasks[k] = v;
+    });
+    return { tasks: tasks, updatedAt: Number(o.updatedAt || 0) };
+}
+function wbSpanKindsApply(o) {
+    const n = _spanKindsNormalize(o);
+    if (n.updatedAt >= Number(WB_SPAN_KINDS.updatedAt || 0)) {
+        WB_SPAN_KINDS = n;
+        try { localStorage.setItem(SPAN_KINDS_KEY, JSON.stringify(WB_SPAN_KINDS)); } catch (e) {}
+    }
+}
+function wbSpanKindsLoadLocal() {
+    try {
+        const c = localStorage.getItem(SPAN_KINDS_KEY);
+        if (c) WB_SPAN_KINDS = _spanKindsNormalize(JSON.parse(c));
+    } catch (e) {}
+}
+function wbSpanKindOf(tid) {
+    return WB_SPAN_KINDS.tasks[String(tid)] || null;
+}
+async function saveSpanKinds() {
+    WB_SPAN_KINDS.updatedAt = Date.now();
+    try { localStorage.setItem(SPAN_KINDS_KEY, JSON.stringify(WB_SPAN_KINDS)); } catch (e) {}
+    if (!supabaseClient || !getSupabaseConfig()) return true;
+    const { error } = await supabaseClient.from('plan_settings')
+        .upsert({ key: 'span_kinds', value: {
+            tasks: WB_SPAN_KINDS.tasks, updatedAt: WB_SPAN_KINDS.updatedAt
+        } }, { onConflict: 'key' });
+    if (error) { console.error('[v22.81/R16] 保存 span_kinds 失败:', error); return false; }
+    return true;
+}
+// 显式登记某任务的跨度类型；kind 为 null 时移除登记（回退猜测）。
+//   800ms 防抖合流：批量建多个节点任务时只发一次 upsert，避免多次写 plan_settings 与并发覆盖。
+var _spanKindsTimer = null;
+function wbSpanKindSet(tid, kind) {
+    if (!tid) return;
+    const k = String(tid);
+    if (kind === 'once' || kind === 'range' || kind === 'daily') {
+        WB_SPAN_KINDS.tasks[k] = kind;
+        const t = (appData.tasks || []).find(x => x && String(x.id) === k);
+        if (t) t.spanKind = kind;
+    } else {
+        delete WB_SPAN_KINDS.tasks[k];
+    }
+    WB_SPAN_KINDS.updatedAt = Date.now();
+    try { localStorage.setItem(SPAN_KINDS_KEY, JSON.stringify(WB_SPAN_KINDS)); } catch (e) {}
+    if (_spanKindsTimer) clearTimeout(_spanKindsTimer);
+    _spanKindsTimer = setTimeout(function() { _spanKindsTimer = null; saveSpanKinds(); }, 800);
+}
+// 跨度判定：显式 spanKind 优先，无登记则回退 end==start 猜测（向后兼容）
+function wbTaskIsSingleDay(t) {
+    const k = (t && (wbSpanKindOf(t.id) || t.spanKind)) || '';
+    if (k) return k === 'once';
+    const sd = String((t && (t.startDate || t.planDate || t.dueDate)) || '').slice(0, 10);
+    const ed = String((t && t.endDate) || '').slice(0, 10);
+    return !!(ed && ed === sd);
+}
 function _slotsNormalize(o) {
     o = o && typeof o === 'object' ? o : {};
     const tasks = {};
@@ -1826,16 +1894,21 @@ async function refreshTaskSlots() {
     _slotsLoading = true;
     try {
         const { data, error } = await supabaseClient.from('plan_settings')
-            .select('key,value,updated_at').eq('key', 'task_slots').maybeSingle();
+            .select('key,value,updated_at').in('key', ['task_slots', 'span_kinds']);
         if (error) throw error;
-        if (data && data.value) {
-            const v = typeof data.value === 'string' ? JSON.parse(data.value) : data.value;
-            v.updatedAt = v.updatedAt || (data.updated_at ? Date.parse(data.updated_at) : Date.now());
-            wbSlotsApply(v);
-        } else { wbSlotsLoadLocal(); }
+        let gotAny = false;
+        (data || []).forEach(function(row) {
+            if (!row || !row.value) return;
+            const v = typeof row.value === 'string' ? JSON.parse(row.value) : row.value;
+            v.updatedAt = v.updatedAt || (row.updated_at ? Date.parse(row.updated_at) : Date.now());
+            if (row.key === 'task_slots') { wbSlotsApply(v); gotAny = true; }
+            // 【v22.81/R16】同一次查询顺带解析 span_kinds，零新增请求
+            if (row.key === 'span_kinds') { wbSpanKindsApply(v); gotAny = true; }
+        });
+        if (!gotAny) { wbSlotsLoadLocal(); wbSpanKindsLoadLocal(); }
     } catch (e) {
-        console.warn('[v22.67] 时段偏好云端同步失败，回退本地缓存:', e);
-        wbSlotsLoadLocal();
+        console.warn('[v22.67/v22.81] 时段偏好/跨度类型云端同步失败，回退本地缓存:', e);
+        wbSlotsLoadLocal(); wbSpanKindsLoadLocal();
     } finally { _slotsLoading = false; }
 }
 async function saveTaskSlots() {
@@ -6967,7 +7040,9 @@ function renderHome(mc) {
         function createNodeTask(p, idx, startDate, endDate, wl, ml) {
             const node = p.nodes && p.nodes[idx];
             if (!node || node.status === 'done') return null;
-            if (appData.tasks.some(t => t.projectId === p.id && t.nodeIndex === idx && !t.completed)) return null;
+            // 【v22.81/R13】统一走 taskIdentityKey 幂等键（节点任务 n: projectId#nodeIndex），
+            //   与 inboxToExtraTask / inboxToPlan 同一套防重口径。
+            if (taskAlreadyExists({ projectId: p.id, nodeIndex: idx, title: '', dueDate: endDate })) return null;
             node.status = 'progress';
             node.planDate = startDate;
             const t = {
@@ -6978,6 +7053,8 @@ function renderHome(mc) {
                 est_min: nodeEstMin(node)
             };
             appData.tasks.push(t);
+            // 【v22.81/R16】显式跨度类型：有 endDate 且 > startDate → range；否则 once（含 null）
+            wbSpanKindSet(t.id, (endDate && endDate > startDate) ? 'range' : 'once');
             markNewTask(t);   // 【v22.48】新任务打本地改动标记；【v22.56】并登记"本机新建"，防止上传前被拉取抹掉
             return t;
         }
@@ -7020,7 +7097,8 @@ function renderHome(mc) {
                 } else {
                     t.completed = false;
                     t.completedDate = null;
-                    t.endDate = t.dueDate || t.planDate || null;
+                    // 【v22.81/R19】取消完成不碰 endDate：它代表计划结束日，
+                    //   原来回填 dueDate/planDate 会把「长期任务」造出 end==start 单日。
                 }
                 markTaskDoneEdited(t);   // 【v21.25】节点状态由本地改动，上传前合并以本地为准
                 markModified(t);   // 【v21.59】记录级修改标记（须在完成态赋值之后）
@@ -7522,6 +7600,8 @@ function deletePlansForTask(tid) {
                 const jobs = [];
                 if (planChanged) jobs.push(syncPlanTimeForTask(t.id, nd, slotMode));
                 if (doneChanged) jobs.push(syncCompletedDateForTask(t.id, cd));
+                // 【v22.81/R16】编辑排程日期后重算显式跨度类型
+                wbSpanKindSet(t.id, (String(t.endDate || '') > nd) ? 'range' : 'once');
                 // 【v22.76/R5+D6】"全天(保持原样)"=真的保持：auto 时不删现有偏好。
                 //   原实现 auto=delete 会把下午任务打回上午（圣鼎 bug 的隐藏复现路径）。
                 //   只有明确选 am/pm 才写入对应格。
@@ -7539,7 +7619,8 @@ function deletePlansForTask(tid) {
                 });
             });
         }
-        // 日历任务条点击：优先按 task_id 打开；没有 task_id 的按标题反查 tasks；再不行按排程片段临时构造。
+        // 日历任务条点击：优先按 task_id 打开；无 task_id 时按「项目+节点」严格匹配，
+        //   再退到「唯一标题匹配」，禁止同名多任务时盲取第一条（X8）。
         function editTaskTimeByPlan(planId) {
             let p = null;
             const mp = _wbSlotsPlanMap || {};
@@ -7548,9 +7629,19 @@ function deletePlansForTask(tid) {
             }); });
             if (!p) return;
             if (p.task_id) { editTaskTime(String(p.task_id)); return; }
-            const hit = (appData.tasks || []).find(function(t) { return t && t.title === p.title; });
-            if (hit) { editTaskTime(hit.id); return; }
-            showToast('⚠️ 该排程片段未关联任务，无法编辑完成日期');
+            const all = (appData.tasks || []).filter(function(t) { return t && !t.completed; });
+            // ① 片段带 project_id + node_index 时，精确定位节点任务
+            if (p.project_id != null && p.node_index != null) {
+                const byNode = all.find(function(t) {
+                    return String(t.projectId) === String(p.project_id) && Number(t.nodeIndex) === Number(p.node_index);
+                });
+                if (byNode) { editTaskTime(byNode.id); return; }
+            }
+            // ② 标题兜底：仅当唯一命中才打开，避免同名歧义点错任务
+            const byTitle = all.filter(function(t) { return String(t.title || '') === String(p.title || ''); });
+            if (byTitle.length === 1) { editTaskTime(byTitle[0].id); return; }
+            if (byTitle.length > 1) { showToast('⚠️ 存在多条同名任务，请先在任务分配页确认目标'); return; }
+            showToast('⚠️ 该排程片段未关联任务，无法编辑');
         }
 
         function editTaskDates(tid) {
@@ -7592,6 +7683,8 @@ function deletePlansForTask(tid) {
                 // 【v22.76/R7】改起止日期要把 start/end/due 全字段同步云端，
                 //   原 syncPlanDateForTask 只 PATCH plan_date → 桌面/另一浏览器拿到旧结束日。
                 syncPlanDateForTask(t.id, s, { endDate: e, dueDate: e });
+                // 【v22.81/R16】起止日期编辑后重算显式跨度类型
+                wbSpanKindSet(t.id, (e > s) ? 'range' : 'once');
             });
             overlay.querySelector('#teCancelBtn').addEventListener('click', function() { overlay.remove(); });
         }
@@ -7616,10 +7709,9 @@ function toggleTask(tid, chk) {
         wbFinishTimerFor(t);
     } else {
         t.completedDate = null;
-        // 【v22.76/R3+D3】取消完成恢复排期结束日（用 dueDate/planDate，不臆造）
-        t.endDate = t.dueDate || t.planDate || null;
+        // 【v22.81/R19】取消完成不碰 endDate（计划结束日与完成态无关，避免造出 end==start 单日）
     }
-    // 【v21.59】必须在 completedDate/endDate 赋值之后再打标：
+    // 【v21.59】必须在 completedDate 赋值之后再打标：
     // markModified 会把完成态快照进 _modAtPending（供拉取后回填），早了会存到旧值。
     markModified(t);   // 任务完成态需跨实例裁决，否则被别的实例整表覆盖回未完成
     if (t.projectId && t.nodeIndex !== undefined && t.nodeIndex >= 0) {
@@ -10291,6 +10383,8 @@ function renderSettlement(mc) {
                 return;
             }
             appData.tasks.push(_extra);
+            // 【v22.81/R16】填了未来截止日 → 显式 range（长期）；否则 once（单日）
+            wbSpanKindSet(_extra.id, (due > start) ? 'range' : 'once');
             markNewTask(appData.tasks[appData.tasks.length - 1]);
             saveData();
             syncSettlementsWithProjects();
@@ -10360,6 +10454,8 @@ function renderSettlement(mc) {
                     return;
                 }
                 appData.tasks.push(_newTask);
+                // 【v22.81/R16】显式跨度类型；转入安排本身写 task_plans，不参与长期自动填充
+                wbSpanKindSet(_newTask.id, (dueDate && dueDate > _day0) ? 'range' : 'once');
                 markNewTask(_newTask);   // 【v22.56】登记本机新建，上传成功前不会被拉取抹掉
                 saveData();
             } catch (e) {
@@ -11726,11 +11822,10 @@ function renderSettlement(mc) {
                     const sd = t.startDate || t.planDate || t.dueDate || '';
                     if (!sd) return;
                     if (sd.slice(0, 10) > ds) return;
-                    // 【v22.72】单日任务（endDate==startDate，用户只排了一天）不跨天自动填充：
-                    //   只在开始日当天参与自动排程，之后的日期不再出现。
-                    //   多日长期任务（无 endDate 或 endDate>startDate）保持原行为不受影响。
-                    const _ed = t.endDate || '';
-                    if (_ed && _ed.slice(0, 10) === sd.slice(0, 10) && ds > sd.slice(0, 10)) return;
+                    // 【v22.72 + v22.81/R16】单日任务不跨天自动填充：
+                    //   优先读显式 spanKind（once=单日 / range,daily=长期），无登记时回退
+                    //   end==start 猜测（向后兼容历史任务）。
+                    if (wbTaskIsSingleDay(t) && ds > sd.slice(0, 10)) return;
                     // v22.18：删除 endDate 上限（原逻辑到 endDate 就停止 → 只排一天）
                     if (t.id && inPlan[String(t.id)]) return;
                     out.push(t);
