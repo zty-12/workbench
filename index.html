@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.88">
+    <meta name="app-version" content="22.89">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -7661,6 +7661,12 @@ function deletePlansForTask(tid) {
                 + '<option value="once"' + (spanCur === 'once' ? ' selected' : '') + '>仅今天（只在开始日显示）</option>'
                 + '<option value="daily"' + (spanCur === 'daily' ? ' selected' : '') + '>长期每天（每天自动填充）</option></select>'
                 + '<div style="font-size:11px;color:#94a3b8;margin-top:4px;">“仅今天”不受截止日影响；“长期每天”即使单日也每天显示</div></div>'
+                // 【v22.89】新增「计划结束日期」：原来弹窗只能改排程日期，
+                //   结束日仅在"原本就是单日"时被动跟随 → 用户无法主动调整长期任务的结束日
+                //   （圣鼎/可扬的 endDate 卡在 12-18，想改都改不了）。
+                + '<div style="margin-bottom:12px;"><label style="font-size:12px;color:#64748b;display:block;margin-bottom:4px;">计划结束日期</label>'
+                + '<input id="ettEnd" type="date" value="' + esc(String(t.endDate || t.dueDate || '').slice(0, 10)) + '" style="width:100%;padding:8px 12px;border-radius:8px;border:1px solid #e2e8f0;font-size:14px;">'
+                + '<div style="font-size:11px;color:#94a3b8;margin-top:4px;">留空 = 不限结束日（长期任务按跨度持续排程）；改动会同步到排程片段</div></div>'
                 + '<div style="margin-bottom:16px;"><label style="font-size:12px;color:#64748b;display:block;margin-bottom:4px;">完成日期</label>'
                 + '<input id="ettDone" type="date" value="' + esc(doneDate) + '" style="width:100%;padding:8px 12px;border-radius:8px;border:1px solid #e2e8f0;font-size:14px;">'
                 + '<div style="font-size:11px;color:#94a3b8;margin-top:4px;">留空表示清除完成日期（不影响完成状态；取消完成请用待办里的勾选）</div></div>'
@@ -7699,6 +7705,8 @@ function deletePlansForTask(tid) {
                 const nd = overlay.querySelector('#ettDate').value;
                 const slotMode = overlay.querySelector('#ettSlot').value;
                 const cd = overlay.querySelector('#ettDone').value;
+                const _endEl = overlay.querySelector('#ettEnd');
+                const newEnd = _endEl ? String(_endEl.value || '').slice(0, 10) : '';
                 if (!nd) { showAlert('请选择排程日期'); return; }
                 const oldPlan = String(t.planDate || t.startDate || t.dueDate || '').slice(0, 10);
                 const oldStart = String(t.startDate || t.planDate || '').slice(0, 10);
@@ -7706,12 +7714,19 @@ function deletePlansForTask(tid) {
                 const oldDone = String(t.completedDate || '').slice(0, 10);
                 const planChanged = (nd !== oldPlan) || (slotMode === 'am' || slotMode === 'pm');
                 const doneChanged = (cd !== oldDone);
+                // 【v22.89】用户显式改了计划结束日期 → 以用户输入为准，优先于"单日跟随"
+                const endChanged = (newEnd !== oldEnd);
                 // 本地先改，打标记防 30s 拉取回滚
                 // 【v22.80/R20】只改排程起点，不抹平长期任务的 dueDate/endDate；
                 //   仅原本就是单日（end==start 或 endDate 为空）才同步结束日。
+                // 【v22.89】但用户在本弹窗里显式改了结束日时，必须尊重用户输入。
                 const _wasSingle = !oldEnd || oldEnd === oldStart;
                 t.planDate = nd; t.startDate = nd;
-                if (_wasSingle) { t.endDate = nd; t.dueDate = nd; }
+                if (endChanged) {
+                    // 【v22.89】用户显式设置/清空了计划结束日期
+                    t.endDate = newEnd || null;
+                    t.dueDate = newEnd || null;
+                } else if (_wasSingle) { t.endDate = nd; t.dueDate = nd; }
                 if (doneChanged) t.completedDate = cd || null;
                 // 【v22.80/R30】markTaskDoneEdited 只在完成态真正变动时打，纯改日期不误触发完成态保护
                 markModified(t);
@@ -7722,6 +7737,11 @@ function deletePlansForTask(tid) {
                 // 云端同步（并行，互不阻塞）
                 const jobs = [];
                 if (planChanged) jobs.push(syncPlanTimeForTask(t.id, nd, slotMode));
+                // 【v22.89】只改了计划结束日期（排程日没动）时也要同步到排程片段，
+                //   否则云端 task_plans 仍是旧 end_date → 下次拉取又把改动顶回去。
+                if (endChanged && !planChanged && newEnd) {
+                    jobs.push(syncPlanDateForTask(t.id, nd, { endDate: newEnd, dueDate: newEnd }));
+                }
                 if (doneChanged) jobs.push(syncCompletedDateForTask(t.id, cd));
                 // 【v22.83】选「自动」即移除显式登记（回退日期推断）；
                 //   只有显式选「仅今天 / 长期每天」才写 once / daily
