@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.89">
+    <meta name="app-version" content="22.90">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -492,7 +492,10 @@ tr.settlement-default { border-left:4px solid #adb5bd; }
 
 .report-preview-box .field-content {
     word-break: break-word !important;
-    white-space: pre-wrap !important;
+    /* 【v22.90】pre-wrap → pre-line：内容里的换行已由 <br> 表达，
+       pre-wrap 会把 <br> 再叠一次真实换行 → 行距翻倍、模板缩进被原样渲染
+       （截图：未完成与原因/下周三件事的条目明显右移）。 */
+    white-space: pre-line !important;
     overflow-wrap: break-word !important;
 }
 
@@ -12593,6 +12596,125 @@ function renderSettlement(mc) {
         // ============================================================
         // 日志
         // ============================================================
+// =====【v22.90】历史日志：搜索 + 折叠 =====
+// 状态：搜索词、是否展开全部（默认只显示最近 LOG_PREVIEW_COUNT 条）
+const LOG_PREVIEW_COUNT = 5;
+if (typeof window._logQuery === 'undefined') window._logQuery = '';
+if (typeof window._logExpanded === 'undefined') window._logExpanded = false;
+
+// 按内容 / 日期 / 项目名过滤，返回按日期倒序的结果
+function getFilteredLogs() {
+    const q = (window._logQuery || '').trim().toLowerCase();
+    const sorted = (appData.workLogs || []).slice()
+        .sort((a, b) => (b.date || '').localeCompare(a.date || ''));
+    if (!q) return sorted;
+    return sorted.filter(l => {
+        const projName = l.projectId ? getProjectName(l.projectId) : '';
+        return (l.content || '').toLowerCase().includes(q)
+            || (l.date || '').includes(q)
+            || (projName || '').toLowerCase().includes(q);
+    });
+}
+
+// 搜索框输入：只更新状态并重绘日志区，不丢焦点
+function onLogSearchInput(val) {
+    window._logQuery = val || '';
+    window._logExpanded = false;          // 新搜索总是先收起
+    const box = document.getElementById('logSearchBox');
+    const caret = box ? box.selectionStart : null;
+    // 清除按钮是否显示，取决于是否有关键词
+    const wrap = document.getElementById('logSearchWrap');
+    const clr = document.getElementById('logSearchClear');
+    if (clr) clr.style.display = (window._logQuery.trim() ? '' : 'none');
+    const listEl = document.getElementById('logListBox');
+    if (listEl) listEl.innerHTML = buildLogListHtml(_isMobileLogLayout());
+    if (box) { box.focus(); if (caret != null) { try { box.setSelectionRange(caret, caret); } catch (e) {} } }
+}
+
+function _isMobileLogLayout() { return window.innerWidth <= 768; }
+
+function toggleLogExpanded() {
+    window._logExpanded = !window._logExpanded;
+    const listEl = document.getElementById('logListBox');
+    if (listEl) listEl.innerHTML = buildLogListHtml(_isMobileLogLayout());
+}
+
+function clearLogSearch() {
+    window._logQuery = '';
+    window._logExpanded = false;
+    const box = document.getElementById('logSearchBox');
+    if (box) box.value = '';
+    const clr = document.getElementById('logSearchClear');
+    if (clr) clr.style.display = 'none';
+    const listEl = document.getElementById('logListBox');
+    if (listEl) listEl.innerHTML = buildLogListHtml(_isMobileLogLayout());
+    if (box) box.focus();
+}
+
+// 生成日志列表 HTML（移动端 / 桌面端两套样式）
+function buildLogListHtml(isMobile) {
+    const all = getFilteredLogs();
+    const isSearching = !!(window._logQuery || '').trim();
+    // 搜索中：显示全部命中结果；未搜索：默认折叠只显示最近 N 条
+    const expanded = isSearching || !!window._logExpanded;
+    const shown = expanded ? all : all.slice(0, LOG_PREVIEW_COUNT);
+    const hidden = all.length - shown.length;
+
+    if (!all.length) {
+        return (window._logQuery || '').trim()
+            ? '<div class="empty-state">没有匹配「' + esc(window._logQuery) + '」的日志</div>'
+            : '<div class="empty-state">暂无日志</div>';
+    }
+
+    const rows = shown.map(l => {
+        const projName = l.projectId ? getProjectName(l.projectId) : '无关联';
+        if (isMobile) {
+            return `<div style="padding:8px 10px;border-bottom:1px solid var(--m-border);font-size:13px;">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                    <span style="font-weight:600;color:var(--primary);font-size:12px;">${l.date} ${projName!=='无关联'?'['+esc(projName)+']':''}</span>
+                    <div>
+                        <button class="btn btn-xs" onclick="editLog('${l.id}')">✎</button>
+                        <button class="btn btn-xs btn-ghost" onclick="deleteLog('${l.id}')">✕</button>
+                    </div>
+                </div>
+                <span style="color:var(--m-text);">${esc(l.content)}</span>
+            </div>`;
+        }
+        return `<div style="display:flex;align-items:center;justify-content:space-between;padding:6px 0;border-bottom:1px solid #f1f5f9;font-size:13px;">
+            <span>${l.date} <span style="color:var(--primary);font-weight:500;">${projName!=='无关联'?'['+esc(projName)+']':''}</span> ${esc(l.content)}</span>
+            <div>
+              <button class="btn btn-xs" onclick="editLog('${l.id}')">✎</button>
+              <button class="btn btn-xs btn-ghost" onclick="deleteLog('${l.id}')">✕</button>
+            </div>
+          </div>`;
+    }).join('');
+
+    let footer = '';
+    if (isSearching) {
+        footer = `<div style="text-align:center;padding:6px 0;font-size:12px;color:var(--text-secondary);">共 ${all.length} 条匹配</div>`;
+    } else if (hidden > 0 || expanded) {
+        const label = expanded
+            ? `收起（只显示最近 ${LOG_PREVIEW_COUNT} 条）`
+            : `展开全部（还有 ${hidden} 条）`;
+        footer = `<div style="text-align:center;padding:8px 0;">
+            <button class="btn btn-xs btn-ghost" onclick="toggleLogExpanded()">${label}</button>
+        </div>`;
+    }
+    return rows + footer;
+}
+
+// 搜索框 HTML（两端共用）；清除按钮常驻，仅控制显示，避免重绘时丢失
+function buildLogSearchHtml() {
+    const q = window._logQuery || '';
+    return `<div id="logSearchWrap" style="display:flex;align-items:center;gap:6px;margin-bottom:6px;">
+        <input id="logSearchBox" type="text" value="${esc(q)}" placeholder="🔍 搜索日志（内容 / 日期 / 项目）"
+            oninput="onLogSearchInput(this.value)"
+            style="flex:1;min-width:0;padding:6px 10px;border-radius:8px;border:1px solid #e2e8f0;font-size:13px;">
+        <button id="logSearchClear" class="btn btn-xs btn-ghost" onclick="clearLogSearch()"
+            style="display:${q.trim() ? '' : 'none'};">清除</button>
+    </div>`;
+}
+
 function renderLogs(mc) {
     const _mt = mc ? mc.scrollTop : 0;
     requestAnimationFrame(() => { if (mc) { const _mx = Math.max(0, mc.scrollHeight - mc.clientHeight); mc.scrollTop = Math.min(_mt, _mx); } });
@@ -12647,20 +12769,9 @@ function renderLogs(mc) {
                 </div>
                 <div style="margin-top:16px;">
                     <h4 style="color:var(--primary);font-size:14px;margin-bottom:8px;">历史日志</h4>
-                    <div style="overflow-y:auto;max-height:50vh;-webkit-overflow-scrolling:touch;">
-                        ${appData.workLogs.slice().sort((a, b) => (b.date || '').localeCompare(a.date || '')).map(l => {
-                            const projName = l.projectId ? getProjectName(l.projectId) : '无关联';
-                            return `<div style="padding:8px 10px;border-bottom:1px solid var(--m-border);font-size:13px;">
-                                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
-                                    <span style="font-weight:600;color:var(--primary);font-size:12px;">${l.date} ${projName!=='无关联'?'['+esc(projName)+']':''}</span>
-                                    <div>
-                                        <button class="btn btn-xs" onclick="editLog('${l.id}')">✎</button>
-                                        <button class="btn btn-xs btn-ghost" onclick="deleteLog('${l.id}')">✕</button>
-                                    </div>
-                                </div>
-                                <span style="color:var(--m-text);">${esc(l.content)}</span>
-                            </div>`;
-                        }).join('') || '<div class="empty-state">暂无日志</div>'}
+                    ${buildLogSearchHtml()}
+                    <div id="logListBox" style="overflow-y:auto;max-height:50vh;-webkit-overflow-scrolling:touch;">
+                        ${buildLogListHtml(true)}
                     </div>
                 </div>
             </div>
@@ -12697,17 +12808,11 @@ function renderLogs(mc) {
               <textarea id="logContent" placeholder="输入工作日志..." style="width:100%;height:120px;max-height:40vh;padding:12px;border:1px solid #e2e8f0;border-radius:10px;font-size:13px;"></textarea>
               <button class="btn btn-primary" style="margin-top:8px;" onclick="addWorkLog()">保存日志</button>
               <div style="margin-top:16px;flex:1;overflow-y:auto;">
-                <h4 style="color:var(--primary);font-size:14px;">历史日志</h4>
-                ${appData.workLogs.slice().sort((a, b) => (b.date || '').localeCompare(a.date || '')).map(l => {
-                    const projName = l.projectId ? getProjectName(l.projectId) : '无关联';
-                    return `<div style="display:flex;align-items:center;justify-content:space-between;padding:6px 0;border-bottom:1px solid #f1f5f9;font-size:13px;">
-                        <span>${l.date} <span style="color:var(--primary);font-weight:500;">[${projName}]</span> ${esc(l.content)}</span>
-                        <div>
-                          <button class="btn btn-xs" onclick="editLog('${l.id}')">✎</button>
-                          <button class="btn btn-xs btn-ghost" onclick="deleteLog('${l.id}')">✕</button>
-                        </div>
-                      </div>`;
-                }).join('') || '<div class="empty-state">暂无日志</div>'}
+                <h4 style="color:var(--primary);font-size:14px;margin-bottom:6px;">历史日志</h4>
+                ${buildLogSearchHtml()}
+                <div id="logListBox">
+                  ${buildLogListHtml(false)}
+                </div>
               </div>
             </div>
           </div>
@@ -14766,9 +14871,7 @@ function previewReportFromEditor() {
                  data-manual="${manual ? '1' : '0'}"
                  oninput="onReportFieldInput(this)"
                  onblur="flushReportContentFlush()"
-                 style="margin:1px 0 4px 0;padding:2px 0;min-height:22px;border-radius:4px;background:#fff;border:1px solid #e9ecef;font-size:12px;line-height:1.5;text-indent:0;">
-                ${formattedContent || '点击输入内容...'}
-            </div>
+                 style="margin:1px 0 4px 0;padding:2px 0;min-height:22px;border-radius:4px;background:#fff;border:1px solid #e9ecef;font-size:12px;line-height:1.5;text-indent:0;">${formattedContent || '点击输入内容...'}</div>
         `;
     });
 
