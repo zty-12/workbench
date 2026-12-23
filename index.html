@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.90">
+    <meta name="app-version" content="22.91">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -335,7 +335,8 @@ body { background:var(--bg); display:flex; height:100vh; overflow:hidden; color:
 .project-list-sidebar h4 { color:var(--primary); font-size:14px; margin-bottom:8px; }
 .project-list-sidebar>div { padding:6px 10px; border-radius:var(--radius-sm); margin-bottom:4px; background:#f8fafc; font-size:13px; border-left:3px solid var(--primary-light); }
 .log-input-area { flex:1; display:flex; flex-direction:column; }
-.log-input-area textarea { width:100%; padding:12px; border:1px solid var(--border); border-radius:var(--radius-sm); font-size:13px; background:#fafcff; transition:border 0.2s; flex:1; }
+/* 【v22.91】取消 flex:1 拉伸，输入区不再占据页面大半；可按需拖拽放大 */
+.log-input-area textarea { width:100%; height:88px; min-height:72px; max-height:200px; resize:vertical; padding:10px 12px; border:1px solid var(--border); border-radius:var(--radius-sm); font-size:13px; background:#fafcff; transition:border 0.2s; flex:0 0 auto; }
 .log-input-area textarea:focus { border-color:var(--primary); outline:none; box-shadow:0 0 0 3px rgba(26,58,92,0.08); }
 /* ===== v22.61 个人休假 ===== */
 .slot-leave { background: repeating-linear-gradient(135deg, rgba(245,158,11,0.10) 0, rgba(245,158,11,0.10) 6px, rgba(245,158,11,0.03) 6px, rgba(245,158,11,0.03) 12px) !important; }
@@ -999,7 +1000,7 @@ tr.settlement-default { border-left:4px solid #adb5bd; }
     .project-list-sidebar { width:100%; max-height:160px; overflow-y:auto; -webkit-overflow-scrolling:touch; border-right:none; border-bottom:1px solid var(--border); padding-bottom:10px; margin-bottom:10px; }
     .project-list-sidebar h4 { font-size:13px; margin-bottom:8px; }
     .log-input-area { width:100%; }
-    .log-input-area textarea { height:120px; font-size:16px; }
+    .log-input-area textarea { height:88px; font-size:16px; }
     .log-input-area .btn-primary { width:100%; min-height:40px; font-size:14px; }
     .log-project-item { padding:8px 12px; font-size:13px; min-height:36px; display:flex; align-items:center; }
     .settlement-summary { flex-wrap:wrap; gap:6px; padding:10px 12px; font-size:12px; }
@@ -1164,7 +1165,7 @@ tr.settlement-default { border-left:4px solid #adb5bd; }
     #settlementCard .settlement-summary .stat-item { display:flex; align-items:baseline; justify-content:center; gap:4px; font-size:12px; }
 
     /* 日志页 textarea 高度微调 */
-    .log-input-area textarea { height: 120px !important; }
+    .log-input-area textarea { height: 88px !important; }
 
     /* ===== 【v21.3】数据填报卡片化 ===== */
     .m-data-cards { display:flex; flex-direction:column; gap:10px; }
@@ -12628,6 +12629,7 @@ function onLogSearchInput(val) {
     if (clr) clr.style.display = (window._logQuery.trim() ? '' : 'none');
     const listEl = document.getElementById('logListBox');
     if (listEl) listEl.innerHTML = buildLogListHtml(_isMobileLogLayout());
+    refreshLogToggleBtn();
     if (box) { box.focus(); if (caret != null) { try { box.setSelectionRange(caret, caret); } catch (e) {} } }
 }
 
@@ -12637,6 +12639,37 @@ function toggleLogExpanded() {
     window._logExpanded = !window._logExpanded;
     const listEl = document.getElementById('logListBox');
     if (listEl) listEl.innerHTML = buildLogListHtml(_isMobileLogLayout());
+    refreshLogToggleBtn();
+}
+
+// 【v22.91】展开/收起按钮常驻在搜索框右侧（列表容器之外），无论展开多少条都无需滚到底
+function buildLogToggleBtnHtml() {
+    const all = getFilteredLogs();
+    const isSearching = !!(window._logQuery || '').trim();
+    const expanded = isSearching || !!window._logExpanded;
+    const shownCount = expanded ? all.length : Math.min(all.length, LOG_PREVIEW_COUNT);
+    const hidden = Math.max(0, all.length - shownCount);
+    let label = '', show = false, disabled = false;
+    if (isSearching) { label = '共 ' + all.length + ' 条匹配'; show = true; disabled = true; }
+    else if (hidden > 0) { label = '▾ 展开全部（还有 ' + hidden + ' 条）'; show = true; }
+    else if (expanded && all.length > LOG_PREVIEW_COUNT) {
+        label = '▴ 收起（只显示最近 ' + LOG_PREVIEW_COUNT + ' 条）'; show = true;
+    }
+    return '<button id="logToggleBtn" class="btn btn-xs btn-ghost" onclick="toggleLogExpanded()" '
+        + 'style="white-space:nowrap;flex-shrink:0;' + (show ? '' : 'display:none;') + '"'
+        + (disabled ? ' disabled' : '') + '>' + label + '</button>';
+}
+
+function refreshLogToggleBtn() {
+    const old = document.getElementById('logToggleBtn');
+    const html = buildLogToggleBtnHtml();
+    if (old) { old.outerHTML = html; return; }
+    const wrap = document.getElementById('logSearchWrap');
+    if (wrap) {
+        const box = document.createElement('div');
+        box.innerHTML = html;
+        if (box.firstChild) wrap.appendChild(box.firstChild);
+    }
 }
 
 function clearLogSearch() {
@@ -12648,6 +12681,7 @@ function clearLogSearch() {
     if (clr) clr.style.display = 'none';
     const listEl = document.getElementById('logListBox');
     if (listEl) listEl.innerHTML = buildLogListHtml(_isMobileLogLayout());
+    refreshLogToggleBtn();
     if (box) box.focus();
 }
 
@@ -12689,29 +12723,20 @@ function buildLogListHtml(isMobile) {
           </div>`;
     }).join('');
 
-    let footer = '';
-    if (isSearching) {
-        footer = `<div style="text-align:center;padding:6px 0;font-size:12px;color:var(--text-secondary);">共 ${all.length} 条匹配</div>`;
-    } else if (hidden > 0 || expanded) {
-        const label = expanded
-            ? `收起（只显示最近 ${LOG_PREVIEW_COUNT} 条）`
-            : `展开全部（还有 ${hidden} 条）`;
-        footer = `<div style="text-align:center;padding:8px 0;">
-            <button class="btn btn-xs btn-ghost" onclick="toggleLogExpanded()">${label}</button>
-        </div>`;
-    }
-    return rows + footer;
+    // 【v22.91】展开/收起与匹配计数已移至搜索框同行（列表外），此处只输出日志行
+    return rows;
 }
 
 // 搜索框 HTML（两端共用）；清除按钮常驻，仅控制显示，避免重绘时丢失
 function buildLogSearchHtml() {
     const q = window._logQuery || '';
-    return `<div id="logSearchWrap" style="display:flex;align-items:center;gap:6px;margin-bottom:6px;">
+    return `<div id="logSearchWrap" style="display:flex;align-items:center;gap:6px;margin-bottom:6px;flex-wrap:wrap;">
         <input id="logSearchBox" type="text" value="${esc(q)}" placeholder="🔍 搜索日志（内容 / 日期 / 项目）"
             oninput="onLogSearchInput(this.value)"
-            style="flex:1;min-width:0;padding:6px 10px;border-radius:8px;border:1px solid #e2e8f0;font-size:13px;">
+            style="flex:1;min-width:120px;padding:6px 10px;border-radius:8px;border:1px solid #e2e8f0;font-size:13px;">
         <button id="logSearchClear" class="btn btn-xs btn-ghost" onclick="clearLogSearch()"
             style="display:${q.trim() ? '' : 'none'};">清除</button>
+        ${buildLogToggleBtnHtml()}
     </div>`;
 }
 
@@ -12759,7 +12784,7 @@ function renderLogs(mc) {
                     </div>
                 </div>
                 <div class="log-input-area" style="margin-top:10px;">
-                    <textarea id="logContent" placeholder="输入工作日志..." style="width:100%;height:100px;max-height:40vh;padding:12px;border:1px solid var(--m-border);border-radius:10px;font-size:16px;"></textarea>
+                    <textarea id="logContent" placeholder="输入工作日志..." style="width:100%;height:88px;min-height:72px;max-height:200px;resize:vertical;padding:10px 12px;border:1px solid var(--m-border);border-radius:10px;font-size:16px;"></textarea>
                     <div style="display:flex;gap:8px;margin-top:8px;">
                       <button class="btn btn-primary" style="flex:1;" onclick="addWorkLog()">保存日志</button>
                       <!-- v22.28 断点三行：下班前用，停在哪 / 为什么停 / 下次第一步 -->
@@ -12805,9 +12830,9 @@ function renderLogs(mc) {
                 <span style="font-weight:500;font-size:13px;">📅 日期</span>
                 <input type="date" id="logDate" value="${fmtLocal()}" style="padding:4px 10px;border-radius:8px;border:1px solid #e2e8f0;font-size:13px;">
               </div>
-              <textarea id="logContent" placeholder="输入工作日志..." style="width:100%;height:120px;max-height:40vh;padding:12px;border:1px solid #e2e8f0;border-radius:10px;font-size:13px;"></textarea>
+              <textarea id="logContent" placeholder="输入工作日志..." style="width:100%;height:88px;min-height:72px;max-height:200px;resize:vertical;padding:10px 12px;border:1px solid #e2e8f0;border-radius:10px;font-size:13px;"></textarea>
               <button class="btn btn-primary" style="margin-top:8px;" onclick="addWorkLog()">保存日志</button>
-              <div style="margin-top:16px;flex:1;overflow-y:auto;">
+              <div style="margin-top:10px;flex:1;min-height:0;overflow-y:auto;">
                 <h4 style="color:var(--primary);font-size:14px;margin-bottom:6px;">历史日志</h4>
                 ${buildLogSearchHtml()}
                 <div id="logListBox">
