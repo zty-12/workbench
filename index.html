@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.91">
+    <meta name="app-version" content="22.92">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -12599,7 +12599,7 @@ function renderSettlement(mc) {
         // ============================================================
 // =====【v22.90】历史日志：搜索 + 折叠 =====
 // 状态：搜索词、是否展开全部（默认只显示最近 LOG_PREVIEW_COUNT 条）
-const LOG_PREVIEW_COUNT = 5;
+const LOG_PREVIEW_COUNT = 14; // 【v22.92】桌面默认显示 14 条，填满一页可用空间；移动端见 logPreviewLimit()
 if (typeof window._logQuery === 'undefined') window._logQuery = '';
 if (typeof window._logExpanded === 'undefined') window._logExpanded = false;
 
@@ -12634,6 +12634,9 @@ function onLogSearchInput(val) {
 }
 
 function _isMobileLogLayout() { return window.innerWidth <= 768; }
+// 【v22.92】移动端视口较矮显示 8 条；历史列表容器本身 flex:1 + min-height:0 + overflow-y:auto，
+// 内容再多也只在卡片内滚动，页面整体始终不超过一屏。
+function logPreviewLimit() { return _isMobileLogLayout() ? 8 : LOG_PREVIEW_COUNT; }
 
 function toggleLogExpanded() {
     window._logExpanded = !window._logExpanded;
@@ -12647,13 +12650,14 @@ function buildLogToggleBtnHtml() {
     const all = getFilteredLogs();
     const isSearching = !!(window._logQuery || '').trim();
     const expanded = isSearching || !!window._logExpanded;
-    const shownCount = expanded ? all.length : Math.min(all.length, LOG_PREVIEW_COUNT);
+    const limit = logPreviewLimit();
+    const shownCount = expanded ? all.length : Math.min(all.length, limit);
     const hidden = Math.max(0, all.length - shownCount);
     let label = '', show = false, disabled = false;
     if (isSearching) { label = '共 ' + all.length + ' 条匹配'; show = true; disabled = true; }
     else if (hidden > 0) { label = '▾ 展开全部（还有 ' + hidden + ' 条）'; show = true; }
     else if (expanded && all.length > LOG_PREVIEW_COUNT) {
-        label = '▴ 收起（只显示最近 ' + LOG_PREVIEW_COUNT + ' 条）'; show = true;
+        label = '▴ 收起（只显示最近 ' + limit + ' 条）'; show = true;
     }
     return '<button id="logToggleBtn" class="btn btn-xs btn-ghost" onclick="toggleLogExpanded()" '
         + 'style="white-space:nowrap;flex-shrink:0;' + (show ? '' : 'display:none;') + '"'
@@ -12691,7 +12695,7 @@ function buildLogListHtml(isMobile) {
     const isSearching = !!(window._logQuery || '').trim();
     // 搜索中：显示全部命中结果；未搜索：默认折叠只显示最近 N 条
     const expanded = isSearching || !!window._logExpanded;
-    const shown = expanded ? all : all.slice(0, LOG_PREVIEW_COUNT);
+    const shown = expanded ? all : all.slice(0, logPreviewLimit());
     const hidden = all.length - shown.length;
 
     if (!all.length) {
