@@ -1,8 +1,8 @@
-// sw.js - v117 三处显式跨度（自动/仅今天/长期每天）+ 首页收件箱开工提醒
+// sw.js - v127 周报纳入工作日志零散事务 + 恢复日志页优化
 // v112 批次 2+3 上线：完成日口径统一、快照字段补齐、云端补回映射、
 // 幂等键、转入失败回滚、自动带出节点非单日。
 // 双层保险：SW 层（本文件）+ 页面首屏哨兵，都做完整性校验与 Range 自愈。
-const CACHE_NAME = 'workbench-v124';
+const CACHE_NAME = 'workbench-v127';
 const urlsToCache = ['manifest.json'];  // 不再缓存首页，避免缓存到截断副本
 const END_MARK = '<!--' + 'WB-END-OF-FILE' + '-->';
 const CHUNK = 65536;
