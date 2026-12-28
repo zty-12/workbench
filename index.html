@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.93">
+    <meta name="app-version" content="22.94">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -6552,6 +6552,7 @@ async function manualSync() {
                 // 【v22.20 #6】补上报告内容/模板、收件箱、长期完成度：
                 // 原来指纹只含 projects/tasks，云端改了报告和收件箱后 30 秒内不会重绘对应页面。
                 push(JSON.stringify(appData.reportContents || {}));
+                push(JSON.stringify(appData.reportByPeriod || {}));
                 push(JSON.stringify(appData.reportTemplates || {}));
                 try {
                     push(localStorage.getItem('wb_inbox_v1') || '[]');
@@ -13292,8 +13293,7 @@ function weeklyDraftFields() {
     return fs.length ? fs.slice() : ['项目概况', '本周工作内容', '完成进度', '下周计划', '存在问题'];
 }
 function weeklyDraftContents() {
-    if (!appData.reportContents) appData.reportContents = { weekly: {}, monthly: {} };
-    if (!appData.reportContents.weekly) appData.reportContents.weekly = {};
+    wbActivatePeriod('weekly');
     return appData.reportContents.weekly;
 }
 function renderWeeklyDraftBody() {
@@ -13320,12 +13320,193 @@ function renderWeeklyDraftBody() {
             + reportContentToSafeHtml(ct[f] || '') + '</div>';
     }).join('') + '<div class="wk-tip">💡 点击内容直接修改，自动保存到周报模板内容；「模板编辑器」可调整字段、保存历史报告。</div>';
 }
-function weeklyPeriodText() {
+// 【v22.94】报告周期可选 + 按周期自动留存（换周不再丢上周内容）
+function wbPad2(n) { return String(n).padStart(2, '0'); }
+function wbFmtDate(d) { return d.getFullYear() + '-' + wbPad2(d.getMonth() + 1) + '-' + wbPad2(d.getDate()); }
+function wbParseDate(s) {
+    const a = String(s || '').split('-').map(Number);
+    return new Date(a[0] || 2000, (a[1] || 1) - 1, a[2] || 1);
+}
+function wbReportRange(type) {
+    const t = (type === 'monthly') ? 'monthly' : 'weekly';
+    const sel = window._reportPeriod || (window._reportPeriod = {});
     const now = new Date();
-    const day = now.getDay();
-    const ws = new Date(now); ws.setDate(now.getDate() - (day === 0 ? 6 : day - 1));
-    const we = new Date(ws); we.setDate(ws.getDate() + 6);
-    return fmtLocal(ws) + ' ~ ' + fmtLocal(we);
+    let start, end, nextStart, nextEnd, curStartStr, label, isCurrent;
+    if (t === 'weekly') {
+        const curMon = new Date(now); curMon.setDate(now.getDate() - ((now.getDay() + 6) % 7));
+        curStartStr = wbFmtDate(curMon);
+        start = sel.weekly ? wbParseDate(sel.weekly) : curMon;
+        end = new Date(start); end.setDate(start.getDate() + 6);
+        nextStart = new Date(start); nextStart.setDate(start.getDate() + 7);
+        nextEnd = new Date(nextStart); nextEnd.setDate(nextStart.getDate() + 6);
+        label = wbFmtDate(start) + ' ~ ' + wbFmtDate(end);
+        isCurrent = (wbFmtDate(start) === curStartStr);
+    } else {
+        curStartStr = now.getFullYear() + '-' + wbPad2(now.getMonth() + 1);
+        const m = sel.monthly || curStartStr;
+        const a = m.split('-').map(Number);
+        const y = a[0] || now.getFullYear(), mo = a[1] || now.getMonth() + 1;
+        start = new Date(y, mo - 1, 1);
+        end = new Date(y, mo, 0);
+        nextStart = new Date(y, mo, 1);
+        nextEnd = new Date(y, mo + 1, 0);
+        label = y + '年' + mo + '月（' + wbFmtDate(start) + ' ~ ' + wbFmtDate(end) + '）';
+        isCurrent = (m === curStartStr);
+    }
+    return {
+        type: t, start: start, end: end,
+        startStr: wbFmtDate(start), endStr: wbFmtDate(end),
+        label: label,
+        nextStartStr: wbFmtDate(nextStart), nextEndStr: wbFmtDate(nextEnd),
+        curStartStr: curStartStr, isCurrent: isCurrent
+    };
+}
+function wbActivatePeriod(type) {
+    const r = wbReportRange(type);
+    const t = r.type;
+    if (!appData.reportByPeriod || typeof appData.reportByPeriod !== 'object') appData.reportByPeriod = {};
+    const key = t + ':' + r.startStr;
+    let b = appData.reportByPeriod[key];
+    if (!b || typeof b !== 'object') {
+        // 旧数据一次性迁移：只有当前周期继承旧的单份 reportContents / reportManualFlags
+        const legacyCt = (appData.reportContents && appData.reportContents[t]) || {};
+        const legacyMan = (appData.reportManualFlags && appData.reportManualFlags[t]) || {};
+        const contents = {}, manual = {};
+        if (r.isCurrent) {
+            Object.keys(legacyCt).forEach(function(f) { if (String(legacyCt[f] || '').trim()) contents[f] = legacyCt[f]; });
+            Object.keys(legacyMan).forEach(function(f) { if (legacyMan[f]) manual[f] = true; });
+        }
+        b = { contents: contents, manual: manual, updatedAt: '' };
+        appData.reportByPeriod[key] = b;
+    }
+    if (!b.contents || typeof b.contents !== 'object') b.contents = {};
+    if (!b.manual || typeof b.manual !== 'object') b.manual = {};
+    // 兼容代理：旧代码读 appData.reportContents[type] 自动指向当前所选周期
+    if (!appData.reportContents) appData.reportContents = { weekly: {}, monthly: {} };
+    appData.reportContents[t] = b.contents;
+    if (!appData.reportManualFlags) appData.reportManualFlags = { weekly: {}, monthly: {} };
+    appData.reportManualFlags[t] = b.manual;
+    return b;
+}
+function weeklyPeriodText() { return wbReportRange('weekly').label; }
+function wbPeriodOptions(type) {
+    const r = wbReportRange(type);
+    const list = [];
+    const now = new Date();
+    if (r.type === 'weekly') {
+        const curMon = new Date(now); curMon.setDate(now.getDate() - ((now.getDay() + 6) % 7));
+        for (let i = 0; i < 12; i++) {
+            const s = new Date(curMon); s.setDate(curMon.getDate() - i * 7);
+            const e = new Date(s); e.setDate(s.getDate() + 6);
+            const val = wbFmtDate(s);
+            list.push({ value: val, label: wbFmtDate(s) + ' ~ ' + wbFmtDate(e) + (i === 0 ? '（本周）' : i === 1 ? '（上周）' : '') });
+        }
+    } else {
+        for (let i = 0; i < 12; i++) {
+            const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+            const val = d.getFullYear() + '-' + wbPad2(d.getMonth() + 1);
+            list.push({ value: val, label: val.replace('-', '年') + '月' + (i === 0 ? '（本月）' : i === 1 ? '（上月）' : '') });
+        }
+    }
+    if (!list.some(function(x) { return x.value === r.startStr; })) {
+        list.unshift({ value: r.startStr, label: r.label + '（自定义）' });
+    }
+    return list;
+}
+function wbPeriodSelectorHtml(type) {
+    const r = wbReportRange(type);
+    const opts = wbPeriodOptions(type).map(function(o) {
+        return '<option value="' + o.value + '"' + (o.value === r.startStr ? ' selected' : '') + '>' + esc(o.label) + '</option>';
+    }).join('');
+    const dateVal = r.type === 'weekly' ? r.startStr : (r.startStr.slice(0, 7) + '-01');
+    return '<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:8px;padding:6px 8px;background:#f6f9fc;border:1px solid #e3eaf2;border-radius:6px;">'
+        + '<span style="font-size:12px;font-weight:600;color:var(--primary);">📅 报告周期</span>'
+        + '<button class="btn btn-xs btn-ghost" onclick="shiftReportPeriod(-1)">◀ 上一' + (r.type === 'weekly' ? '周' : '月') + '</button>'
+        + '<select id="wbReportPeriodSel" onchange="setReportPeriod(this.value)" style="font-size:12px;padding:3px 6px;border:1px solid #cbd5e1;border-radius:4px;background:#fff;">' + opts + '</select>'
+        + '<button class="btn btn-xs btn-ghost" onclick="shiftReportPeriod(1)">下一' + (r.type === 'weekly' ? '周' : '月') + ' ▶</button>'
+        + '<input type="date" value="' + dateVal + '" onchange="setReportPeriodByDate(this.value)" title="选任意日期，自动定位到所在周期" style="font-size:12px;padding:2px 4px;border:1px solid #cbd5e1;border-radius:4px;">'
+        + '<button class="btn btn-xs ' + (r.isCurrent ? 'btn-primary' : 'btn-ghost') + '" onclick="resetReportPeriod()">回到本' + (r.type === 'weekly' ? '周' : '月') + '</button>'
+        + '<span style="font-size:11px;color:var(--text-secondary);">各周期内容独立留存，忘记点「保存报告」也不会丢</span>'
+        + '</div>';
+}
+function wbAutoArchivePeriod(type) {
+    try {
+        const b = wbActivatePeriod(type);
+        const r = wbReportRange(type);
+        const fields = (appData.reportTemplates && appData.reportTemplates[r.type]) || [];
+        const contentStr = fields.map(function(f) { return String(b.contents[f] || '').trim(); }).join('');
+        if (!contentStr.trim()) return;
+        if (!appData.reportHistory) appData.reportHistory = [];
+        if (appData.reportHistory.some(function(h) { return h && h.period === r.label && h.type === r.type; })) return;
+        const fieldContents = {};
+        fields.forEach(function(f) { fieldContents[f] = String(b.contents[f] || ''); });
+        appData.reportHistory.unshift({
+            id: 'hist_auto_' + r.type + '_' + r.startStr,
+            type: r.type,
+            title: r.type === 'weekly' ? '环境咨询周报' : '环境咨询月报',
+            period: r.label,
+            generatedAt: new Date().toISOString(),
+            auto: true,
+            fields: fields.map(function(f) { return { name: f, content: fieldContents[f] }; }),
+            rawContents: fieldContents
+        });
+        saveData();
+    } catch (e) { console.warn('报告周期自动归档失败', e); }
+}
+function setReportPeriod(val) {
+    if (!val) return;
+    const type = window._reportType || 'weekly';
+    const cur = wbReportRange(type);
+    if (val === cur.startStr) return;
+    wbAutoArchivePeriod(type);
+    if (typeof flushReportContentFlush === 'function') flushReportContentFlush();
+    if (typeof saveData === 'function') saveData();
+    window._reportPeriod = window._reportPeriod || {};
+    window._reportPeriod[type] = val;
+    wbActivatePeriod(type);
+    renderReportTemplate(document.getElementById('mainContent'));
+    showToast('已切换到周期 ' + wbReportRange(type).label);
+}
+function shiftReportPeriod(delta) {
+    const type = window._reportType || 'weekly';
+    const r = wbReportRange(type);
+    const d = new Date(r.start);
+    if (r.type === 'weekly') d.setDate(d.getDate() + delta * 7);
+    else { d.setDate(1); d.setMonth(d.getMonth() + delta); }
+    setReportPeriod(wbFmtDate(d));
+}
+function resetReportPeriod() {
+    const type = window._reportType || 'weekly';
+    setReportPeriod(wbReportRange(type).curStartStr);
+}
+function setReportPeriodByDate(val) {
+    if (!val) return;
+    const type = window._reportType || 'weekly';
+    const d = wbParseDate(val);
+    if (type === 'weekly') {
+        d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+        setReportPeriod(wbFmtDate(d));
+    } else {
+        setReportPeriod(d.getFullYear() + '-' + wbPad2(d.getMonth() + 1));
+    }
+}
+function loadReportHistory(id) {
+    const item = (appData.reportHistory || []).find(function(h) { return h && h.id === id; });
+    if (!item) { showAlert('记录不存在'); return; }
+    const type = item.type === 'monthly' ? 'monthly' : 'weekly';
+    const startStr = (String(item.period || '').match(/^\d{4}-\d{2}-\d{2}/) || [])[0];
+    if (!startStr) { showAlert('该历史记录无法定位周期'); return; }
+    window._reportType = type;
+    window._reportPeriod = window._reportPeriod || {};
+    window._reportPeriod[type] = startStr;
+    const b = wbActivatePeriod(type);
+    const raw = item.rawContents || {};
+    (item.fields || []).forEach(function(f) { if (f && f.name) raw[f.name] = String(f.content || ''); });
+    Object.keys(raw).forEach(function(f) { b.contents[f] = raw[f]; b.manual[f] = true; });
+    b.updatedAt = new Date().toISOString();
+    saveData();
+    renderReportTemplate(document.getElementById('mainContent'));
+    showToast('已载入 ' + item.period + ' 的报告，可继续编辑或导出');
 }
 function weeklyDraftText() {
     const ct = weeklyDraftContents();
@@ -13383,7 +13564,7 @@ function generateFivePartWeekly() {
         if (document.getElementById('reportPreviewContent')) {
             try { previewReportFromEditor(); } catch (e) { console.warn('周报预览刷新失败', e); }
         }
-        showToast('✅ 周报草稿已按模板字段生成');
+        showToast('✅ ' + wbReportRange('weekly').label + ' 周报草稿已按模板字段生成');
     };
     if (!supabaseClient || !getSupabaseConfig()) { _doGenerate(); return window._weeklyDraft; }
     showToast('⏳ 正在读取本周最新排程…');
@@ -14334,13 +14515,13 @@ function ensureWeekPlans(cb, force) {
     //   用户在桌面勾完成 → 写入 task_plans，网页缓存仍是旧快照 →
     //   日历显示「已完成 3」，周报却写「本周暂无完成任务」（用户实测）。
     //   生成周报时必须强制重拉，才能读到最新的 done 行。
-    if (force) { window._allPlansForWeek = null; }
+    wbActivatePeriod('weekly');
+    const _wr = wbReportRange('weekly');
+    const _cacheKey = _wr.startStr + '~' + _wr.endStr;
+    if (force || window._allPlansForWeekKey !== _cacheKey) { window._allPlansForWeek = null; window._allPlansForWeekKey = _cacheKey; }
     if (!force && window._allPlansForWeek && window._allPlansForWeek.length) { if (cb) cb(window._allPlansForWeek); return; }
     if (!supabaseClient || !getSupabaseConfig()) { window._allPlansForWeek = []; if (cb) cb([]); return; }
-    const now = new Date();
-    const wsDate = new Date(now); wsDate.setDate(now.getDate() - ((now.getDay() + 6) % 7));
-    const weDate = new Date(wsDate); weDate.setDate(wsDate.getDate() + 6);
-    const ws = fmtLocal(wsDate), we = fmtLocal(weDate);
+    const ws = _wr.startStr, we = _wr.endStr;
     supabaseClient.from('task_plans').select('*')
       .gte('plan_date', ws).lte('plan_date', we).limit(1000)
       .then(function(res) {
@@ -14353,27 +14534,12 @@ function generateReportContent(type, fieldName) {
     const today = fmtLocal(now);
     const activeProjects = appData.projects.filter(p => !p.archived && !p.shelved && !p.terminated);
     const allTasks = appData.tasks || [];
-    const day = now.getDay();
-    const weekStart = new Date(now);
-    weekStart.setDate(now.getDate() - (day === 0 ? 6 : day - 1));
-    const weekEnd = new Date(weekStart);
-    weekEnd.setDate(weekStart.getDate() + 6);
-    const weekStartStr = fmtLocal(weekStart);
-    const weekEndStr = fmtLocal(weekEnd);
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-    const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0);
-    const monthStartStr = fmtLocal(monthStart);
-    const monthEndStr = fmtLocal(monthEnd);
-    const nextWeekStart = new Date(weekStart);
-    nextWeekStart.setDate(weekStart.getDate() + 7);
-    const nextWeekEnd = new Date(nextWeekStart);
-    nextWeekEnd.setDate(nextWeekStart.getDate() + 6);
-    const nextWeekStartStr = fmtLocal(nextWeekStart);
-    const nextWeekEndStr = fmtLocal(nextWeekEnd);
-    const nextMonthStart = new Date(now.getFullYear(), now.getMonth() + 1, 1);
-    const nextMonthEnd = new Date(now.getFullYear(), now.getMonth() + 2, 0);
-    const nextMonthStartStr = fmtLocal(nextMonthStart);
-    const nextMonthEndStr = fmtLocal(nextMonthEnd);
+    wbActivatePeriod(type);
+    const _r = wbReportRange(type);
+    const weekStartStr = _r.startStr, weekEndStr = _r.endStr;
+    const nextWeekStartStr = _r.nextStartStr, nextWeekEndStr = _r.nextEndStr;
+    const monthStartStr = _r.startStr, monthEndStr = _r.endStr;
+    const nextMonthStartStr = _r.nextStartStr, nextMonthEndStr = _r.nextEndStr;
     const field = fieldName.toLowerCase();
 
     // === 【v22.19】五段式周报字段（编辑器与收件箱周报共用）===
@@ -14417,10 +14583,7 @@ function generateReportContent(type, fieldName) {
     if (field.includes('工时') || field.includes('时间分布')) {
         const NL = String.fromCharCode(10);
         const plans = (window._allPlansForWeek || []);
-        const wsD = new Date(); wsD.setDate(wsD.getDate() - ((wsD.getDay() + 6) % 7));
-        const wsStr = fmtLocal(wsD);
-        const weD = new Date(wsD); weD.setDate(weD.getDate() + 6);
-        const weStr = fmtLocal(weD);
+        const wsStr = weekStartStr, weStr = weekEndStr;
         const byTitle = {};
         let total = 0;
         plans.forEach(function(p) {
@@ -14697,6 +14860,7 @@ function renderReportTemplate(mc) {
     window._reportType = type;
     const fields = appData.reportTemplates[type] || [];
 
+    wbActivatePeriod(type);
     if (!appData.reportContents) appData.reportContents = { weekly: {}, monthly: {} };
     if (!appData.reportContents[type]) appData.reportContents[type] = {};
 
@@ -14729,6 +14893,7 @@ function renderReportTemplate(mc) {
                     <button class="btn btn-sm btn-success" onclick="saveReportSnapshot()">💾 保存报告</button>
                     <button class="btn btn-sm btn-ghost" onclick="navigateTo('inbox')">📥 收件箱</button>
                 </div>
+                ${wbPeriodSelectorHtml(type)}
                 <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;align-items:center;">
                     <span class="tag" style="background:#e8f1fa;color:#1a3a5c;">📅 收件箱周报已合并至此</span>
                     <button class="btn btn-sm" style="background:#0d9488;color:white;" onclick="applyFivePartTemplate()">🧩 套用五段式</button>
@@ -14851,6 +15016,7 @@ function renderReportTemplate(mc) {
         // 【v21.25】报告字段输入统一入口：改为存纯文本（innerText），从源头不再写入 HTML
         function onReportFieldInput(el) {
             if (!el) return;
+            wbActivatePeriod(type === 'monthly' ? 'monthly' : (window._reportType || 'weekly'));
             const type = window._reportType || 'weekly';
             const field = el.dataset ? el.dataset.field : null;
             if (!field) return;
@@ -14863,6 +15029,7 @@ function renderReportTemplate(mc) {
         }
 
         function saveReportContentField(type, field, content) {
+            wbActivatePeriod(type === 'monthly' ? 'monthly' : (window._reportType || 'weekly'));
             if (!appData.reportContents) appData.reportContents = { weekly: {}, monthly: {} };
             if (!appData.reportContents[type]) appData.reportContents[type] = {};
             appData.reportContents[type][field] = content;
@@ -14871,6 +15038,7 @@ function renderReportTemplate(mc) {
         }
 
         function saveReportContent(type) {
+            wbActivatePeriod(type === 'monthly' ? 'monthly' : (window._reportType || 'weekly'));
             if (!appData.reportContents) appData.reportContents = { weekly: {}, monthly: {} };
             if (!appData.reportContents[type]) appData.reportContents[type] = {};
             const preview = document.getElementById('reportPreviewContent');
@@ -14891,6 +15059,7 @@ function renderReportTemplate(mc) {
         }
 
         function clearReportContent(type) {
+            wbActivatePeriod(type === 'monthly' ? 'monthly' : (window._reportType || 'weekly'));
             showConfirm('确认清空所有报告内容？', function() {
                 if (!appData.reportContents) appData.reportContents = { weekly: {}, monthly: {} };
                 if (!appData.reportContents[type]) appData.reportContents[type] = {};
@@ -14920,24 +15089,10 @@ function previewReportFromEditor() {
         return;
     }
 
-    // 计算报告周期
+    // 计算报告周期（跟随用户所选周期）
+    wbActivatePeriod(type);
     const now = new Date();
-    const day = now.getDay();
-    const weekStart = new Date(now);
-    weekStart.setDate(now.getDate() - (day === 0 ? 6 : day - 1));
-    const weekEnd = new Date(weekStart);
-    weekEnd.setDate(weekStart.getDate() + 6);
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-    const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0);
-    const formatDate = (d) => {
-        const y = d.getFullYear();
-        const m = String(d.getMonth() + 1).padStart(2, '0');
-        const dd = String(d.getDate()).padStart(2, '0');
-        return `${y}-${m}-${dd}`;
-    };
-    const reportPeriod = type === 'weekly' 
-        ? `${formatDate(weekStart)} ~ ${formatDate(weekEnd)}`
-        : `${formatDate(monthStart)} ~ ${formatDate(monthEnd)}`;
+    const reportPeriod = wbReportRange(type).label;
     const reportTitle = type === 'weekly' ? '环境咨询周报' : '环境咨询月报';
     const generateTime = now.toLocaleString('zh-CN');
 
@@ -15012,23 +15167,9 @@ function saveReportSnapshot() {
         }
     });
 
+    wbActivatePeriod(type);
     const now = new Date();
-    const day = now.getDay();
-    const weekStart = new Date(now);
-    weekStart.setDate(now.getDate() - (day === 0 ? 6 : day - 1));
-    const weekEnd = new Date(weekStart);
-    weekEnd.setDate(weekStart.getDate() + 6);
-    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-    const monthEnd = new Date(now.getFullYear(), now.getMonth() + 1, 0);
-    const formatDate = (d) => {
-        const y = d.getFullYear();
-        const m = String(d.getMonth() + 1).padStart(2, '0');
-        const dd = String(d.getDate()).padStart(2, '0');
-        return `${y}-${m}-${dd}`;
-    };
-    const reportPeriod = type === 'weekly' 
-        ? `${formatDate(weekStart)} ~ ${formatDate(weekEnd)}`
-        : `${formatDate(monthStart)} ~ ${formatDate(monthEnd)}`;
+    const reportPeriod = wbReportRange(type).label;
     const reportTitle = type === 'weekly' ? '环境咨询周报' : '环境咨询月报';
 
     const snapshot = {
@@ -15067,6 +15208,7 @@ function viewReportHistory() {
             </div>
             <div style="font-size:12px;color:var(--text-secondary);">
                 ${new Date(item.generatedAt).toLocaleString('zh-CN')}
+                <button class="btn btn-xs btn-info" onclick="event.stopPropagation(); loadReportHistory('${item.id}')" style="margin-left:6px;">载入编辑</button>
                 <button class="btn btn-xs btn-ghost" onclick="event.stopPropagation(); deleteReportHistory('${item.id}')" style="margin-left:6px;">✕</button>
             </div>
         </div>
@@ -16449,6 +16591,13 @@ grant insert, select, delete on public.snapshots to anon;</pre>
         window.removeReportField = removeReportField;
         window.saveReportTemplate = saveReportTemplate;
         window.switchReportType = switchReportType;
+        window.setReportPeriod = setReportPeriod;
+        window.shiftReportPeriod = shiftReportPeriod;
+        window.resetReportPeriod = resetReportPeriod;
+        window.setReportPeriodByDate = setReportPeriodByDate;
+        window.loadReportHistory = loadReportHistory;
+        window.wbReportRange = wbReportRange;
+        window.wbActivatePeriod = wbActivatePeriod;
         window.exportReportTemplate = exportReportTemplate;
         window.importReportTemplate = importReportTemplate;
         window.toggleTaskComplete = toggleTaskComplete;
