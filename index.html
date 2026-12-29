@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.103">
+    <meta name="app-version" content="22.104">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -11119,9 +11119,13 @@ function renderSettlement(mc) {
                             // 【v22.30】带上桌面端标记的深度块/硬截止，否则网页端任何
                             //   排程操作（转入、重排）都会把它们清掉——桌面设的"不可打断"
                             //   和"优先占位"在网页操作一次后全部失效。
-                            if (p.isDeepBlock != null) row.isDeepBlock = !!p.isDeepBlock;
-                            if (p.isHardDeadline != null) row.isHardDeadline = !!p.isHardDeadline;
-                            if (p.dueDate) row.dueDate = p.dueDate;
+                            // 【v22.104 关键修复】isDeepBlock/isHardDeadline/dueDate 三列云端 task_plans
+                            //   表不存在（PGRST204: Could not find the 'dueDate' column），无条件带上
+                            //   会让整批 upsert 400 失败 → 有截止日的转入全部失败回滚。
+                            //   现按 _planCols 探测结果条件携带。
+                            if (cols.deep && p.isDeepBlock != null) row.isDeepBlock = !!p.isDeepBlock;
+                            if (cols.hard && p.isHardDeadline != null) row.isHardDeadline = !!p.isHardDeadline;
+                            if (cols.due && p.dueDate) row.dueDate = p.dueDate;
                             if (cols.seg) row.seg_min = p.seg_min;
                             if (cols.src) row.source = p.source;
                             return row;
@@ -11456,6 +11460,10 @@ function renderSettlement(mc) {
                               };
                               if (cols.seg) row.seg_min = p.seg_min;
                               if (cols.src) row.source = p.source;
+                              // 【v22.104】同上：无列不携带，避免 PGRST204 整批失败
+                              if (cols.deep && p.isDeepBlock != null) row.isDeepBlock = !!p.isDeepBlock;
+                              if (cols.hard && p.isHardDeadline != null) row.isHardDeadline = !!p.isHardDeadline;
+                              if (cols.due && p.dueDate) row.dueDate = p.dueDate;
                               return row;
                           });
                           const write = payload.length
@@ -12145,7 +12153,7 @@ function renderSettlement(mc) {
               .then(function(res) {
                 if (res.error || !res.data || !res.data.length) { cb({ seg: false, src: false }); return; }
                 const k = Object.keys(res.data[0]);
-                _planColsHas = { seg: k.indexOf('seg_min') >= 0, src: k.indexOf('source') >= 0 };
+                _planColsHas = { seg: k.indexOf('seg_min') >= 0, src: k.indexOf('source') >= 0, due: k.indexOf('dueDate') >= 0, deep: k.indexOf('isDeepBlock') >= 0, hard: k.indexOf('isHardDeadline') >= 0 };
                 cb(_planColsHas);
             }).catch(function() { cb({ seg: false, src: false }); });
         }
