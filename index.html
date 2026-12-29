@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.101">
+    <meta name="app-version" content="22.102">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -12579,8 +12579,7 @@ function renderSettlement(mc) {
                 });
             });
             if (!rows.length) { showToast('ℹ️ 当前日历没有可上云的排程'); return; }
-            showConfirm('把当前 ' + rows.length + ' 条排程写入云端 task_plans？
-（用于修复"日历有排程、云端为空"）', function() {
+            showConfirm('把当前 ' + rows.length + ' 条排程写入云端 task_plans？\n（用于修复"日历有排程、云端为空"）', function() {
                 let done = 0, failed = 0;
                 const chunks = [];
                 for (let i = 0; i < rows.length; i += 200) chunks.push(rows.slice(i, i + 200));
