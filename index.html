@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.94">
+    <meta name="app-version" content="22.95">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -7200,10 +7200,52 @@ function renderHome(mc) {
             return t;
         }
         // 仅带出紧邻的下一个未完成节点，不连环生成一串（节点耗时不一，一次铺太多反而乱）
+        // 【v22.95】查某任务排的是上午还是下午（用于决定自动带出的下一节点是否顺延到明天）。
+        //   来源：task_plans 排程（_wbSlotsPlanMap，按 projectId+nodeIndex 或 task_id 匹配）
+        //        → 时段偏好（WB_SLOTS）→ 无信息返回 'am'（保持原行为）。
+        function wbTaskSlotOf(p, idx) {
+            try {
+                var pid = String((p && p.id) || '');
+                var tid = '';
+                var ts = (typeof appData !== 'undefined' && appData.tasks) || [];
+                for (var i = 0; i < ts.length; i++) {
+                    var t = ts[i];
+                    if (t && String(t.projectId || '') === pid && t.nodeIndex === idx) { tid = String(t.id || ''); break; }
+                }
+                var mp = _wbSlotsPlanMap || {};
+                var found = null;
+                Object.keys(mp).forEach(function(d) {
+                    if (found) return;
+                    ['am', 'pm'].forEach(function(sl) {
+                        if (found) return;
+                        ((mp[d] || {})[sl] || []).forEach(function(x) {
+                            if (found) return;
+                            if ((tid && String(x.task_id || '') === tid)
+                                || (String(x.projectId || '') === pid && x.nodeIndex === idx)) found = sl;
+                        });
+                    });
+                });
+                if (found) return found === 'pm' ? 'pm' : 'am';
+                if (tid && typeof wbSlotPrefOf === 'function') {
+                    var pf = wbSlotPrefOf(tid);
+                    if (pf === 'am' || pf === 'pm') return pf;
+                }
+            } catch (e) {}
+            return 'am';
+        }
+
         function autoAdvanceNextNode(p, doneIdx) {
             if (!isAutoNextNodeEnabled()) return false;
             const nodes = p.nodes || [];
-            const day = wbNextWorkday(new Date());
+            // 【v22.95】下午时段完成的节点 → 下一节点顺延到第二天。
+            //   用户要求：第一个任务在下午完成时，自动带出的下一节点应排到第二天，
+            //   而不是挤在当天（当天下午容量已被用掉）。
+            //   wbNextWorkday 对"今天"会返回今天本身（今天就是工作日），
+            //   所以下午完成时改从明天起找下一个工作日。
+            const _slotOfDone = wbTaskSlotOf(p, doneIdx);
+            const _base = new Date();
+            if (_slotOfDone === 'pm') _base.setDate(_base.getDate() + 1);
+            const day = wbNextWorkday(_base);
             const start = fmtLocal(day);
             // 【v22.78 / R15】endDate 不再等于 startDate。
             //   原实现传 start 作为 endDate → 单日任务，叠加 v22.72「单日不跨天」规则，
@@ -16688,6 +16730,16 @@ function toggleFreeze(page) {
       })();
     </script>
 
+<!-- v22.95 2026-12-29 下午完成 → 自动带出的下一节点顺延到第二天
+     【用户反馈】第一个任务是在下午时段完成的，自动带出的下一个节点任务却排在当天。
+     根因：autoAdvanceNextNode 用 wbNextWorkday(new Date()) 起算，而今天本身就是工作日，
+          wbNextWorkday 对"今天"返回今天 → 下一节点永远落在当天（下午剩余容量已用完）。
+     修法：新增 wbTaskSlotOf(p, idx) 查该节点排的时段（task_plans 排程 → WB_SLOTS 偏好 → 默认 am）；
+          时段为 pm 时，起算日改为明天，再找下一个工作日。
+     桌面端同步：_auto_advance_next_node 用 _task_done_slot(task) 查时段，
+          pm 时 _next_workday_str(today) 顺延到下一工作日。
+     版本戳：app-version 22.94 → 22.95，sw.js CACHE_NAME v128 → v129。
+     ------------------------------------------------------------ -->
 <!-- v22.90 2026-12-25 辖区上云 + 工作日志折叠/搜索 + 报告预览缩进
      ①【辖区丢失修复】用户反馈「辖区全部选好保存上传后，当天正常，第二天就没了」。
         【根因】districts / companyDistricts 从未上传到云端：syncToSupabase 的 settingsData
