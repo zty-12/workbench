@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.104">
+    <meta name="app-version" content="22.105">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -12146,16 +12146,21 @@ function renderSettlement(mc) {
         // 探测 task_plans 是否有 seg_min / source 列（老库缺列时自动降级）
         let _planColsHas = null;
         function _planCols(cb) {
-            if (_planColsHas) { cb(_planColsHas); return; }
-            // 【v22.97】探列请求原来没有超时：网络挂起时永不返回，
-            //   转入安排只能等外层兜底误报"30秒未完成"。补 15 秒超时，失败按缺省列处理。
-            withTimeout(supabaseClient.from('task_plans').select('*').limit(1), 8000, '探列 task_plans')
+            // 【v22.105 关键修复】返回 Promise。原实现是纯回调风格、无返回值，
+            //   commitInboxToPlans 里 `return _planCols(function(cols){...})` 拿到 undefined，
+            //   写入明明成功却因 ok=undefined 被误判失败 → 回滚任务行（写入成功+任务被删的孤儿排程）。
+            // cb 的返回值（写入 Promise）必须向外传递，调用方 `return _planCols(function(cols){ return upsert... })`
+            //   才能等到写入完成并以真实结果 resolve。
+            if (_planColsHas) return Promise.resolve(cb ? cb(_planColsHas) : _planColsHas);
+            // 【v22.97】探列请求原来没有超时：网络挂起时永不返回，补 8 秒超时，失败按缺省列处理。
+            const _fb = { seg: false, src: false, due: false, deep: false, hard: false };
+            return withTimeout(supabaseClient.from('task_plans').select('*').limit(1), 8000, '探列 task_plans')
               .then(function(res) {
-                if (res.error || !res.data || !res.data.length) { cb({ seg: false, src: false }); return; }
+                if (res.error || !res.data || !res.data.length) return cb ? cb(_fb) : _fb;
                 const k = Object.keys(res.data[0]);
                 _planColsHas = { seg: k.indexOf('seg_min') >= 0, src: k.indexOf('source') >= 0, due: k.indexOf('dueDate') >= 0, deep: k.indexOf('isDeepBlock') >= 0, hard: k.indexOf('isHardDeadline') >= 0 };
-                cb(_planColsHas);
-            }).catch(function() { cb({ seg: false, src: false }); });
+                return cb ? cb(_planColsHas) : _planColsHas;
+            }).catch(function() { return cb ? cb(_fb) : _fb; });
         }
         // 拉取指定日期范围的 task_plans
         function _slotsLoadPlans(startStr, endStr, cb) {
