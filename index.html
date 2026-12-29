@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.98">
+    <meta name="app-version" content="22.99">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -7191,9 +7191,17 @@ function renderHome(mc) {
         function createNodeTask(p, idx, startDate, endDate, wl, ml) {
             const node = p.nodes && p.nodes[idx];
             if (!node || node.status === 'done') return null;
-            // 【v22.81/R13】统一走 taskIdentityKey 幂等键（节点任务 n: projectId#nodeIndex），
-            //   与 inboxToExtraTask / inboxToPlan 同一套防重口径。
-            if (taskAlreadyExists({ projectId: p.id, nodeIndex: idx, title: '', dueDate: endDate })) return null;
+            // 【v22.99】幂等命中时仍要把节点推进到 progress。
+            //   原实现直接 return null → node.status 永远停在 pending，
+            //   表现为「任务已带出并排期，但项目卡片里该节点还是未开始」。
+            if (taskAlreadyExists({ projectId: p.id, nodeIndex: idx, title: '', dueDate: endDate })) {
+                if (node.status !== 'progress') {
+                    node.status = 'progress';
+                    if (!node.planDate) node.planDate = startDate;
+                    try { markProjectNodesEdited(p); markModified(p); } catch (e) {}
+                }
+                return null;
+            }
             node.status = 'progress';
             node.planDate = startDate;
             const t = {
@@ -7273,29 +7281,39 @@ function renderHome(mc) {
         //   返回 { task: 节点任务, planDate: 它当前排到的日期, title } 或 null。
         function _wbFindAutoNextNodeTask(pid) {
             if (!pid) return null;
+            // 【v22.99】放宽检测：候选 = 该项目下所有 nodeIndex>=0 且未完成的节点任务。
+            //   原来只认 _wbSlotsPlanMap（日历缓存），日历没加载过就永远检测不到 → 漏弹窗。
+            //   现在排期日期优先取 task_plans 缓存，取不到则用任务自身的 planDate/startDate 兜底。
             const tasks = (appData.tasks || []).filter(function(t) {
                 return t && String(t.projectId || '') === String(pid)
                     && Number(t.nodeIndex) >= 0 && !t.completed;
             });
             if (!tasks.length) return null;
-            // 只取 nodeIndex 最小的那个（与 autoAdvanceNextNode 的"只带出紧邻下一个"口径一致）
             tasks.sort(function(a, b) { return Number(a.nodeIndex) - Number(b.nodeIndex); });
-            const nodeTask = tasks[0];
-            // 它必须已在云端排程（task_plans 里有 plan_date）
-            let planDate = '';
+            // 建一个 task_id -> 排期日期 的索引（来自日历缓存）
+            const _planOf = {};
             const mp = _wbSlotsPlanMap || {};
             Object.keys(mp).forEach(function(d) {
-                if (planDate) return;
                 ['am', 'pm'].forEach(function(sl) {
-                    if (planDate) return;
                     ((mp[d] || {})[sl] || []).forEach(function(x) {
-                        if (planDate) return;
-                        if (String(x.task_id || '') === String(nodeTask.id)) planDate = d;
+                        if (x && x.task_id && !_planOf[String(x.task_id)]) {
+                            _planOf[String(x.task_id)] = String(d);
+                        }
                     });
                 });
             });
-            if (!planDate) return null;
-            return { task: nodeTask, planDate: planDate, title: nodeTask.title || '节点任务' };
+            // 挑第一个「有排期」的节点任务；都没有排期则返回 null（不打扰用户）
+            for (let i = 0; i < tasks.length; i++) {
+                const t = tasks[i];
+                let planDate = _planOf[String(t.id)] || '';
+                if (!planDate) {
+                    // 兜底：任务自身的计划日期（转入/节点带出时都会写 planDate）
+                    planDate = String(t.planDate || t.startDate || '').slice(0, 10);
+                }
+                if (!planDate) continue;
+                return { task: t, planDate: planDate, title: t.title || '节点任务' };
+            }
+            return null;
         }
         // 把节点任务从指定日期起顺延到二次修改任务排期之后（整体平移，保持时长）
         function _wbDeferNodeTask(nodeTask, newStartStr) {
@@ -10719,9 +10737,19 @@ function renderSettlement(mc) {
             // 【v22.98 / 方案B】转入前检测：同项目下是否有已带出的节点任务在排期中。
             //   有则弹窗确认是否顺延到本次转入之后，避免用户手动改期。
             const _ownerRaw = String(owner || '');
-            const _pidDetect = (_ownerRaw.indexOf('proj:') === 0) ? _ownerRaw.slice(5)
-                              : ((it && it.projectId) || null);
+            let _pidDetect = (_ownerRaw.indexOf('proj:') === 0) ? _ownerRaw.slice(5)
+                            : ((it && it.projectId) || null);
+            // 【v22.99】历史数据兜底：v22.86 之前 proj: 后面存的是「公司 - 模板」名称而非 id，
+            //   按名称反查 projectId，否则检测永远匹配不到。
+            if (_pidDetect && !(appData.projects || []).some(function(p) { return String(p.id) === String(_pidDetect); })) {
+                const _hit = (appData.projects || []).find(function(p) {
+                    const label = [p.company, getTplName(p.templateId)].filter(Boolean).join(' - ');
+                    return label === String(_pidDetect);
+                });
+                _pidDetect = _hit ? _hit.id : null;
+            }
             const _nodeHit = _wbFindAutoNextNodeTask(_pidDetect);
+            console.log('[转入检测] pid=' + _pidDetect + ' owner=' + _ownerRaw + ' 命中=' + JSON.stringify(_nodeHit ? { title: _nodeHit.title, planDate: _nodeHit.planDate } : null));
             if (_nodeHit) {
                 showConfirm(
                     '检测到项目「' + String(_nodeHit.title).slice(0, 30) + '」已自动带出并排期（' + _nodeHit.planDate + '）。\n\n' +
@@ -10819,7 +10847,14 @@ function renderSettlement(mc) {
             //   原兜底 30s 小于最坏内层耗时，网络稍慢就误报"转入未完成"并回滚
             //   （实际写入可能已成功，造成重复提交风险）。内层请求各自有超时，
             //   真正挂起时最多 15-30s 就会抛错走失败分支，90s 只是上限。
-            withTimeoutFallback(commitInboxToPlans([payload]), 90000, false).then(function(ok) {
+            // 【v22.99】加全链路分步计时，定位到底卡在哪一步（网络 or 同步计算）
+            const _tInbox = Date.now();
+            const _lap = function(tag) { console.log('[转入计时] ' + tag + ' +' + (Date.now() - _tInbox) + 'ms'); };
+            withTimeoutFallback(
+                (function(){
+                    return commitInboxToPlans([payload], _lap);
+                })(),
+                45000, false).then(function(ok) {
                 if (!ok) {
                     finish();
                     // 【v22.78/R14 + v22.80/P5】超时后先查云端是否实际已排程成功，再决定是否回滚。
@@ -11012,16 +11047,21 @@ function renderSettlement(mc) {
             });
             return out;
         }
-        function commitInboxToPlans(items) {
+        function commitInboxToPlans(items, _lap) {
+            _lap = _lap || function(){};
             if (!supabaseClient || !getSupabaseConfig()) return Promise.resolve(false);
             const today = fmtLocal(new Date());
             // 【v22.5】先读云端现有排程 → 跑排程算法 → 写回（不再硬编码 slot='am'）
             // 【v22.98】转入链路专用超时 12 秒（全局 30 秒太长，一个请求卡住就拖 30 秒）
+            _lap('开始读排程');
             return fetchPlanRowsFromToday(today, 12000)
               .then(function(rows) {
+                _lap('读完排程 rows=' + ((rows||[]).length));
                 const existing = (rows || []).map(function(p) { return Object.assign({}, p); });
                 return loadPlanConfigFromCloud().then(function(cfg) {
+                    _lap('读完配置');
                     const r = _slotsScheduleInsert(existing, items, cfg, today);
+                    _lap('排程算法完成 plans=' + ((r.plans||[]).length));
                     const newRows = r.plans.filter(function(p) { return (p.plan_date || '') >= today; });
                     const newIds = {};
                     newRows.forEach(function(p) { newIds[p.id] = 1; });
