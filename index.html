@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.100">
+    <meta name="app-version" content="22.101">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -12541,9 +12541,66 @@ function renderSettlement(mc) {
                 stats.innerHTML = '<span>📋 本周排程 ' + total + ' 项</span>'
                     + '<span>✅ 已完成 ' + done + '</span>'
                     + '<span>⏳ 待办 ' + (total - done) + '</span>'
-                    + '<span style="margin-left:auto;">📝 <button class="btn btn-xs" onclick="openLongProgressDialog()">长期任务完成度</button> · 💡 插单自动顺延</span>';
+                    + '<span style="margin-left:auto;">📝 <button class="btn btn-xs" onclick="openLongProgressDialog()">长期任务完成度</button>'
+                    + ' · <button class="btn btn-xs" onclick="wbSlotsPushCloud()" title="把当前日历排程写入云端 task_plans（用于排查排程未上云）">☁️ 排程上云</button>'
+                    + ' · 💡 插单自动顺延</span>';
             }
         }
+        // 【v22.101】排程上云自检/修复：把当前日历里显示的排程（_wbSlotsPlanMap）写回云端 task_plans。
+        //   用途：① 排查「日历看得到排程、云端 task_plans 却为空」的数据漂移；
+        //        ② 一键把本地排程补齐到云端（登录其它设备/桌面端即可看到）。
+        window.wbSlotsPushCloud = function() {
+            if (!supabaseClient || !getSupabaseConfig()) { showToast('⚠️ 未配置云同步'); return; }
+            const map = _wbSlotsPlanMap || {};
+            const rows = [];
+            Object.keys(map).forEach(function(d) {
+                ['am', 'pm'].forEach(function(sl) {
+                    (map[d][sl] || []).forEach(function(p) {
+                        if (!p || !p.plan_date) return;
+                        const row = {
+                            id: String(p.id || ('plan_' + Date.now() + '_' + rows.length)),
+                            task_id: p.task_id || null,
+                            title: p.title || '',
+                            score: parseInt(p.score || 0, 10) || 0,
+                            est_min: parseInt(p.est_min || 0, 10) || 0,
+                            recorded_min: parseInt(p.recorded_min || 0, 10) || 0,
+                            plan_date: String(p.plan_date).slice(0, 10),
+                            slot: (p.slot === 'pm') ? 'pm' : 'am',
+                            seq: parseInt(p.seq || 0, 10) || 0,
+                            status: p.status || 'planned',
+                            carry_from: p.carry_from || null,
+                            reason: p.reason || '',
+                            note: p.note || '',
+                            created_at: p.created_at || new Date().toISOString(),
+                            updated_at: new Date().toISOString()
+                        };
+                        rows.push(row);
+                    });
+                });
+            });
+            if (!rows.length) { showToast('ℹ️ 当前日历没有可上云的排程'); return; }
+            showConfirm('把当前 ' + rows.length + ' 条排程写入云端 task_plans？
+（用于修复"日历有排程、云端为空"）', function() {
+                let done = 0, failed = 0;
+                const chunks = [];
+                for (let i = 0; i < rows.length; i += 200) chunks.push(rows.slice(i, i + 200));
+                const seq = chunks.reduce(function(pr, c) {
+                    return pr.then(function() {
+                        return withTimeout(
+                            supabaseClient.from('task_plans').upsert(c, { onConflict: 'id' }),
+                            20000, '上云排程'
+                        ).then(function(res) {
+                            if (res && res.error) { failed += c.length; console.error('排程上云失败:', res.error); }
+                            else { done += c.length; }
+                        }).catch(function(e) { failed += c.length; console.error('排程上云异常:', e); });
+                    });
+                }, Promise.resolve());
+                seq.then(function() {
+                    if (failed) showToast('⚠️ 上云 ' + done + ' 条成功，' + failed + ' 条失败（详见控制台）');
+                    else showToast('✅ 已把 ' + done + ' 条排程写入云端');
+                });
+            });
+        };
         function _slotsNavigate(delta) {
             const anchor = _wbSlotsAnchor || _slotsStartOfWeek(new Date());
             const step = _slotsIsDayMode() ? 1 : 7;
