@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.113">
+    <meta name="app-version" content="22.114">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -1861,6 +1861,32 @@ function wbSpanKindSet(tid, kind) {
     try { localStorage.setItem(SPAN_KINDS_KEY, JSON.stringify(WB_SPAN_KINDS)); } catch (e) {}
     if (_spanKindsTimer) clearTimeout(_spanKindsTimer);
     _spanKindsTimer = setTimeout(function() { _spanKindsTimer = null; saveSpanKinds(); }, 800);
+}
+// 【v22.114】一次性迁移：v22.78~v22.113 自动带出的节点任务被误登记为 once，
+//   仅处理「未完成 + 节点任务 + 无 endDate/dueDate + 显式 once」的严格特征，
+//   不碰用户手动改过的任务和已完成任务；每设备只执行一次，最多一次 upsert。
+function wbMigrateNodeSpanKinds() {
+    try {
+        if (localStorage.getItem('wb_node_span_migrated_v1') === '1') return;
+        const tasks = (appData && appData.tasks) || [];
+        const hits = tasks.filter(function(t) {
+            return t && Number(t.nodeIndex) >= 0 && !t.completed
+                && !String(t.endDate || '').slice(0, 10)
+                && !String(t.dueDate || '').slice(0, 10)
+                && WB_SPAN_KINDS.tasks[String(t.id)] === 'once';
+        });
+        if (hits.length) {
+            hits.forEach(function(t) {
+                WB_SPAN_KINDS.tasks[String(t.id)] = 'daily';
+                t.spanKind = 'daily';
+            });
+            WB_SPAN_KINDS.updatedAt = Date.now();
+            try { localStorage.setItem(SPAN_KINDS_KEY, JSON.stringify(WB_SPAN_KINDS)); } catch (e) {}
+            saveSpanKinds();
+            console.log('[v22.114] 已迁移 ' + hits.length + ' 条自动带出节点任务为长期 daily');
+        }
+        localStorage.setItem('wb_node_span_migrated_v1', '1');
+    } catch (e) { console.warn('[v22.114] 节点跨度迁移失败:', e); }
 }
 // 跨度判定：显式 spanKind 优先，无登记则回退 end==start 猜测（向后兼容）
 function wbTaskIsSingleDay(t) {
@@ -6802,6 +6828,7 @@ async function manualSync() {
         // 首页看板（完整）
         // ============================================================
 function renderHome(mc) {
+    wbMigrateNodeSpanKinds();   // 【v22.114】一次性迁移历史自动带出节点任务为长期
     try {
         // =====【v21 新增】移动端"今天要处理"卡片：置顶显示今日/逾期任务=====
         // 逻辑：列出未完成任务中 —— ①逾期(due<today)、②今日(due=today)、③明日(due=tomorrow)
@@ -7300,8 +7327,12 @@ function renderHome(mc) {
                 est_min: nodeEstMin(node)
             };
             appData.tasks.push(t);
-            // 【v22.81/R16】显式跨度类型：有 endDate 且 > startDate → range；否则 once（含 null）
-            wbSpanKindSet(t.id, (endDate && endDate > startDate) ? 'range' : 'once');
+            // 【v22.114】节点任务默认长期（daily）：
+            //   v22.78 起 autoAdvanceNextNode 传 endDate=null 表示「长期任务序列」，
+            //   但原实现把无 endDate 登记为 'once' → wbTaskIsSingleDay 显式优先判成单日，
+            //   次日即从日历/分配页消失（用户实测「节点任务默认都是一天」）。
+            //   现：自动带出（endDate 为空）登记 'daily'；手动分配有明确结束日仍按 range / once。
+            wbSpanKindSet(t.id, !endDate ? 'daily' : ((endDate > startDate) ? 'range' : 'once'));
             markNewTask(t);   // 【v22.48】新任务打本地改动标记；【v22.56】并登记"本机新建"，防止上传前被拉取抹掉
             return t;
         }
@@ -7412,20 +7443,30 @@ function renderHome(mc) {
                     // 【v22.109】顺延必须同时改 dueDate/endDate：
                     //   原来只改 planDate/startDate → 首页今日待办读 t.dueDate 显示旧日期，
                     //   与任务分配页（startDate~endDate）不一致（用户实测：可扬-报批 start=2027-01-04 但 due=2026-12-29）。
-                    const _wasSingle = !t.endDate || t.endDate === t.startDate;
+                    // 【v22.114】节点任务默认长期后，endDate 常为 null：
+                    //   原 _wasSingle 用 !t.endDate 判定 → 顺延会把长期任务写成 end==start 单日。
+                    //   现按显式跨度/结束日区分：无结束日的长期任务只推起点，保持长期。
+                    const _hasEnd = !!String(t.endDate || '').slice(0, 10);
+                    const _isSingle = (typeof wbTaskIsSingleDay === 'function')
+                        ? wbTaskIsSingleDay(t) : (!_hasEnd || t.endDate === t.startDate);
+                    // 先按「原起止日」算时长，再改起点（原实现先改 startDate 后算 _days，
+                    // 会把区间任务顺延时拉长，v22.114 一并修正）
+                    const _days = (function() {
+                        const _a = String(t.endDate || '').slice(0, 10), _b = String(t.startDate || '').slice(0, 10);
+                        if (!_a || !_b) return 0;
+                        const _d1 = new Date(_a + 'T00:00:00'), _d2 = new Date(_b + 'T00:00:00');
+                        return Math.max(0, Math.round((_d1 - _d2) / 86400000));
+                    })();
                     t.planDate = newStartStr;
                     t.startDate = newStartStr;
-                    if (_wasSingle) {
+                    if (!_hasEnd && !_isSingle) {
+                        // 无固定结束日的长期任务：只顺延起点，保持 endDate/dueDate 为空
+                        t.dueDate = null;
+                    } else if (_isSingle) {
                         t.endDate = newStartStr;
                         t.dueDate = newStartStr;
                     } else {
-                        // 长期任务：整体平移（结束日随起点顺延，保持原时长）
-                        const _days = (function() {
-                            const _a = String(t.endDate || '').slice(0, 10), _b = String(t.startDate || '').slice(0, 10);
-                            if (!_a || !_b) return 0;
-                            const _d1 = new Date(_a + 'T00:00:00'), _d2 = new Date(_b + 'T00:00:00');
-                            return Math.max(0, Math.round((_d1 - _d2) / 86400000));
-                        })();
+                        // 有明确结束日的区间/长期任务：整体平移（结束日随起点顺延，保持原时长）
                         const _d = new Date(newStartStr + 'T00:00:00');
                         _d.setDate(_d.getDate() + _days);
                         const _newEnd = fmtLocal(_d);
