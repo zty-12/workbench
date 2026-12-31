@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.112">
+    <meta name="app-version" content="22.113">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -4747,6 +4747,26 @@ function mapCloudTaskToLocal(ct) {
                     appData.commissionTemplates = m;
                 }
             }
+
+            // 【v22.113】辖区从云端 settings 合并（快照分支每次必跑，不再依赖 applySnapshotPayload）
+            //   根因：辖区补拉原来只在 applySnapshotPayload 里，而「快照未变化 → 跳过 payload」
+            //   时该函数根本不被调用 → 刷新后辖区显示全空（用户反复遇到「辖区又没了」）。
+            //   这里挂在 applyCloudSideTablesFromRes 末尾：快照分支每次都会用它回拉 settings，
+            //   所以每次拉取都必然执行一次合并（districts 取 本地∪云端；companyDistricts 同 key 本地优先）。
+            try {
+                const stRows = (res.stRes && !res.stRes.error && Array.isArray(res.stRes.data)) ? res.stRes.data : null;
+                if (stRows) {
+                    const _g = (k) => { const row = stRows.find(x => x && x.key === k); if (!row || row.value == null) return null; try { return JSON.parse(row.value); } catch (e) { return null; } };
+                    const _cloudD = _g('districts');
+                    const _cloudCD = _g('company_districts');
+                    const _locD = Array.isArray(appData.districts) ? appData.districts : [];
+                    const _locCD = (appData.companyDistricts && typeof appData.companyDistricts === 'object') ? appData.companyDistricts : {};
+                    if (Array.isArray(_cloudD)) appData.districts = Array.from(new Set([..._locD, ..._cloudD]));
+                    if (_cloudCD && typeof _cloudCD === 'object') appData.companyDistricts = Object.assign({}, _cloudCD, _locCD);
+                    console.log('[v22.113] 辖区合并(快照侧表): districts=' + (appData.districts || []).length
+                        + ' companyDistricts=' + Object.keys(appData.companyDistricts || {}).length);
+                }
+            } catch (e) { console.warn('[v22.113] 辖区合并失败（保留本地）:', e); }
         }
 
         // ============================================================
