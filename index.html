@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.108">
+    <meta name="app-version" content="22.109">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -7389,10 +7389,36 @@ function renderHome(mc) {
             try {
                 const t = (appData.tasks || []).find(function(x) { return String(x.id) === String(nodeTask.id); });
                 if (t) {
+                    // 【v22.109】顺延必须同时改 dueDate/endDate：
+                    //   原来只改 planDate/startDate → 首页今日待办读 t.dueDate 显示旧日期，
+                    //   与任务分配页（startDate~endDate）不一致（用户实测：可扬-报批 start=2027-01-04 但 due=2026-12-29）。
+                    const _wasSingle = !t.endDate || t.endDate === t.startDate;
                     t.planDate = newStartStr;
                     t.startDate = newStartStr;
-                    if (t.endDate && t.endDate < newStartStr) t.endDate = newStartStr;
+                    if (_wasSingle) {
+                        t.endDate = newStartStr;
+                        t.dueDate = newStartStr;
+                    } else {
+                        // 长期任务：整体平移（结束日随起点顺延，保持原时长）
+                        const _days = (function() {
+                            const _a = String(t.endDate || '').slice(0, 10), _b = String(t.startDate || '').slice(0, 10);
+                            if (!_a || !_b) return 0;
+                            const _d1 = new Date(_a + 'T00:00:00'), _d2 = new Date(_b + 'T00:00:00');
+                            return Math.max(0, Math.round((_d1 - _d2) / 86400000));
+                        })();
+                        const _d = new Date(newStartStr + 'T00:00:00');
+                        _d.setDate(_d.getDate() + _days);
+                        const _newEnd = fmtLocal(_d);
+                        t.endDate = _newEnd;
+                        t.dueDate = _newEnd;
+                    }
                     markModified(t);
+                    // 同步云端 task_plans 排程日期（否则日历仍画在旧日期）
+                    try {
+                        if (typeof syncPlanDateForTask === 'function') {
+                            syncPlanDateForTask(t.id, newStartStr, { endDate: t.endDate, dueDate: t.dueDate });
+                        }
+                    } catch (e) { console.warn('[v22.109] 顺延同步排程失败:', e); }
                 }
                 saveData();
                 return true;
