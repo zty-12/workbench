@@ -127,7 +127,7 @@
          修法：改完日期后按 task_id 找到关联排程片段，单点 PATCH 它们的 plan_date，
                只改日期，绝不碰 status / 完成态；没有排程片段的任务不受影响。 -->
     <!-- 【v22.61 个人休假】新增休假标注（上午/下午/全天），休假时段容量归零、自动顺延；标记时弹受影响任务确认清单，连锁顺延顶部提示且可一键还原。休假数据存 plan_settings.leave_rules，网页与桌面看板共用同一份。 -->
-    <meta name="app-version" content="22.109">
+    <meta name="app-version" content="22.110">
     <!-- 【v21.44 修复】禁止浏览器缓存本页面（与 sw.js 的 cache:'reload' 配合），避免打开时拿到旧 HTML -->
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
     <meta http-equiv="Pragma" content="no-cache">
@@ -7845,6 +7845,24 @@ function deletePlansForTask(tid) {
                   }).catch(function(e) { console.error('[v22.62] 排程时间同步异常:', e); return 0; });
               }).catch(function(e) { console.error('[v22.62] 排程时间同步异常:', e); return 0; });
         }
+        // 【v22.110】同步 tasks 表的 due_date/end_date/start_date/plan_date：
+        //   editTaskTime 弹窗保存时原来只 PATCH task_plans（plan_date/slot），
+        //   tasks 表的 due_date 一直是旧值 → 首页今日待办（读 t.dueDate）刷新后仍是旧日期。
+        function syncTaskDatesToCloud(tid, startDate, endDate) {
+            if (!tid) return Promise.resolve(false);
+            if (!supabaseClient || !getSupabaseConfig()) return Promise.resolve(false);
+            const patch = {};
+            if (startDate) { patch.start_date = startDate; patch.plan_date = startDate; }
+            if (endDate) { patch.end_date = endDate; patch.due_date = endDate; }
+            if (!Object.keys(patch).length) return Promise.resolve(false);
+            return supabaseClient.from('tasks')
+              .update(patch)
+              .eq('id', String(tid))
+              .then(function(up) {
+                if (up.error) { console.error('[v22.110] 更新任务日期失败:', up.error); return false; }
+                return true;
+              }).catch(function(e) { console.error('[v22.110] 任务日期同步异常:', e); return false; });
+        }
         // 改 tasks.completed_date：newDate 为空串表示清空（仅改完成日期，不改 completed 状态；
         // 取消完成请走现有 toggleTask，避免两套口径）。
         function syncCompletedDateForTask(tid, newDate) {
@@ -7977,6 +7995,11 @@ function deletePlansForTask(tid) {
                 //   否则云端 task_plans 仍是旧 end_date → 下次拉取又把改动顶回去。
                 if (endChanged && !planChanged && newEnd) {
                     jobs.push(syncPlanDateForTask(t.id, nd, { endDate: newEnd, dueDate: newEnd }));
+                }
+                // 【v22.110】同步 tasks 表的 start_date/due_date/end_date/plan_date：
+                //   首页今日待办读 t.dueDate，原来云端 tasks 的 due_date 不更新 → 刷新后仍是旧日期。
+                if (planChanged || endChanged) {
+                    jobs.push(syncTaskDatesToCloud(t.id, nd, (endChanged ? newEnd : (t.endDate || t.dueDate || ''))));
                 }
                 if (doneChanged) jobs.push(syncCompletedDateForTask(t.id, cd));
                 // 【v22.83】选「自动」即移除显式登记（回退日期推断）；
